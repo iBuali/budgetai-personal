@@ -292,7 +292,7 @@ struct MainTabs: View {
                 .zIndex(13)
             }
         }
-        .clipped()
+        .background(Theme.canvas.ignoresSafeArea())
         .onChange(of: appState.showDrawer) { _, open in
             guard !isDraggingDrawer else { return }
             let target: CGFloat = open ? 1 : 0
@@ -469,14 +469,16 @@ private struct InteractiveDrawerGestureInstaller: UIViewRepresentable {
             }
 
             if !isDrawerOpen {
-                // Only open on left-to-right swipe
+                // Only open on left-to-right swipe starting from the leading screen edge
+                // so mid-screen leading swipe actions (e.g. Exclude/Include account, Approve/Keep) always work.
                 guard velocity.x > 0 else { return false }
+                let loc = pan.location(in: window)
+                guard loc.x <= 32 else { return false }
                 // Yield completely to NavigationStack swipe-back on pushed screens & any presented sheet
                 if Self.hasActivePushedScreen(from: window.rootViewController) {
                     return false
                 }
                 // Yield to sliders and horizontal scroll views that can still scroll left
-                let loc = pan.location(in: window)
                 if let hit = window.hitTest(loc, with: nil) {
                     if hit is UISlider { return false }
                     if Self.isInsideScrollableHorizontalScrollView(hitView: hit, swipingRight: true) {
