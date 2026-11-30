@@ -631,12 +631,14 @@ struct BudgetAITests {
     }
 
     @Test func safeToSpendSubtractsLiabilities() throws {
+        let cal = Calendar(identifier: .gregorian)
+        let anchorNow = try #require(cal.date(from: DateComponents(year: 2026, month: 11, day: 15, hour: 12)))
         let bank = Account(name: "Checking", kind: .bank, balance: 1000.0)
         let loan = Account(name: "Car Loan", kind: .loan, balance: 4000.0)
         loan.loanTotalAmount = 5000.0
         loan.loanMonthlyInstallment = 200.0
-        let bill = Bill(name: "Internet", amount: 50.0, category: .bills, nextDueDate: .now.addingTimeInterval(86400 * 2), frequency: .monthly)
-        let f = Finance(transactions: [], accounts: [bank, loan], bills: [bill])
+        let bill = Bill(name: "Internet", amount: 50.0, category: .bills, nextDueDate: anchorNow.addingTimeInterval(86400 * 2), frequency: .monthly)
+        let f = Finance(transactions: [], accounts: [bank, loan], bills: [bill], now: anchorNow)
 
         let safe = f.safeToSpend
         #expect(safe.spendable == 1000.0)
