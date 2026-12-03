@@ -233,14 +233,15 @@ struct MainTabs: View {
                 .zIndex(0)
 
             // Dimming scrim over the stationary main screen
-            Color.black.opacity(0.32 * clampedProgress)
-                .ignoresSafeArea()
-                .allowsHitTesting(drawerVisible)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    setDrawerOpen(false)
-                }
-                .zIndex(10)
+            if drawerVisible {
+                Color.black.opacity(0.32 * clampedProgress)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        setDrawerOpen(false)
+                    }
+                    .zIndex(10)
+            }
 
             // Keep drawer mounted and smoothly slide above the main screen without mount/unmount flicker
             SideMenuDrawer(
@@ -449,6 +450,7 @@ private struct InteractiveDrawerGestureInstaller: UIViewRepresentable {
         private weak var attachedWindow: UIWindow?
         private var panGesture: UIPanGestureRecognizer?
         private var startProgress: CGFloat = 0
+        private var touchStartLocation: CGPoint?
 
         init(
             drawerWidth: CGFloat,
@@ -486,13 +488,49 @@ private struct InteractiveDrawerGestureInstaller: UIViewRepresentable {
             attachedWindow = nil
         }
 
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let window = attachedWindow, !isBlocked else { return false }
+            let loc = touch.location(in: window)
+            if !isDrawerOpen {
+                // Only participate in touches starting on the leading screen edge so mid-screen
+                // vertical scrolling and leading swipe actions never hesitate or conflict.
+                guard loc.x <= 36 else {
+                    touchStartLocation = nil
+                    return false
+                }
+                if Self.hasActivePushedScreen(from: window.rootViewController) {
+                    touchStartLocation = nil
+                    return false
+                }
+                if let hit = touch.view {
+                    if hit is UISlider {
+                        touchStartLocation = nil
+                        return false
+                    }
+                    if Self.isInsideScrollableHorizontalScrollView(hitView: hit, swipingRight: true) {
+                        touchStartLocation = nil
+                        return false
+                    }
+                }
+            }
+            touchStartLocation = loc
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard otherGestureRecognizer !== gestureRecognizer else { return false }
+            // Prevent underlying ScrollView pans from pulling/moving the screen vertically
+            // while an edge drawer swipe (or open drawer close-swipe) is being evaluated.
+            return otherGestureRecognizer is UIPanGestureRecognizer
+        }
+
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let window = attachedWindow else { return false }
             if isBlocked { return false }
 
             let velocity = pan.velocity(in: window)
-            guard abs(velocity.x) > abs(velocity.y) * 1.25, abs(velocity.x) > 10 else {
+            guard abs(velocity.x) > abs(velocity.y) * 1.15, abs(velocity.x) > 10 else {
                 return false
             }
 
@@ -500,13 +538,11 @@ private struct InteractiveDrawerGestureInstaller: UIViewRepresentable {
                 // Only open on left-to-right swipe starting from the leading screen edge
                 // so mid-screen leading swipe actions (e.g. Exclude/Include account, Approve/Keep) always work.
                 guard velocity.x > 0 else { return false }
-                let loc = pan.location(in: window)
+                let loc = touchStartLocation ?? pan.location(in: window)
                 guard loc.x <= 36 else { return false }
-                // Yield completely to NavigationStack swipe-back on pushed screens & any presented sheet
                 if Self.hasActivePushedScreen(from: window.rootViewController) {
                     return false
                 }
-                // Yield to sliders and horizontal scroll views that can still scroll left
                 if let hit = window.hitTest(loc, with: nil) {
                     if hit is UISlider { return false }
                     if Self.isInsideScrollableHorizontalScrollView(hitView: hit, swipingRight: true) {
