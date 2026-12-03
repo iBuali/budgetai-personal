@@ -13,28 +13,22 @@ struct TimeMachineDashboardView: View {
     @Query private var goals: [SavingsGoal]
     @Query(sort: \Bill.nextDueDate) private var bills: [Bill]
     @AppStorage(Keys.currency) private var currency = "BHD"
+    @AppStorage(Keys.cycleStartDay) private var cycleStartDay = 1
+    @AppStorage(Keys.timeMachineMainAccountID) private var mainAccountIDRaw = ""
 
-    @State private var period: ForecastPeriod = .threeMonths
-    @State private var selectedAccountID: UUID? = nil
+    @State private var period: ForecastPeriod = .oneMonth
     @State private var selectedDate: Date? = nil
     @State private var selectedGroup: FinancialEventGroup? = nil
     @State private var aiInsight: PrimaryForecastInsight? = nil
     @State private var loadingAI = false
 
-    private var selectableAccounts: [Account] {
-        let liquid = accounts.filter { $0.kind.isLiquid }
-        return liquid.isEmpty ? accounts : liquid
-    }
-
-    private var activeAccount: Account? {
-        if let id = selectedAccountID, let match = accounts.first(where: { $0.id == id }) {
-            return match
-        }
-        return selectableAccounts.first(where: { $0.kind == .bank }) ?? selectableAccounts.first
+    private var mainAccount: Account? {
+        let _ = mainAccountIDRaw
+        return FinancialProjectionEngine.resolveMainAccount(from: accounts)
     }
 
     private var finance: Finance {
-        if let account = activeAccount {
+        if let account = mainAccount {
             return FinancialProjectionEngine.scopedFinance(
                 for: account,
                 transactions: transactions,
@@ -47,23 +41,45 @@ struct TimeMachineDashboardView: View {
         return Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
     }
 
+    private var visaTransactions: [MoneyTransaction] {
+        guard let account = mainAccount else { return [] }
+        return FinancialProjectionEngine.scopedVisaTransactions(
+            for: account,
+            transactions: transactions,
+            accounts: accounts
+        )
+    }
+
     var body: some View {
+        let _ = cycleStartDay
         let f = finance
-        let projection = FinancialProjectionEngine.project(finance: f, period: period, currency: currency)
-        let eventGroups = FinancialProjectionEngine.groupEvents(projection.events, period: period)
+        let projection = FinancialProjectionEngine.project(
+            finance: f,
+            period: period,
+            currency: currency,
+            visaTransactions: visaTransactions
+        )
+        let graphGroups = FinancialProjectionEngine.groupEvents(
+            projection.events,
+            period: period,
+            mergeCategoriesUnderBills: false
+        )
+        let listGroups = FinancialProjectionEngine.groupEvents(
+            projection.events,
+            period: period,
+            mergeCategoriesUnderBills: true
+        )
         let activeInsight = aiInsight ?? projection.primaryInsight
 
         ScrollView {
             VStack(spacing: 16) {
-                if !selectableAccounts.isEmpty {
-                    accountPicker
-                }
+                mainAccountBanner(mainAccount)
                 periodPicker
                 heroSummaryCard(projection)
-                projectionGraphCard(projection, eventGroups: eventGroups)
+                projectionGraphCard(projection, graphGroups: graphGroups)
                 falakInsightCard(activeInsight, projection: projection)
                 simulationsSection
-                upcomingEventsCard(projection, eventGroups: eventGroups)
+                upcomingEventsCard(projection, eventGroups: listGroups)
                 if !projection.missingData.isEmpty || !projection.assumptions.isEmpty {
                     assumptionsCard(projection)
                 }
@@ -76,15 +92,10 @@ struct TimeMachineDashboardView: View {
         .navigationTitle("FALAK Time Machine")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
-        .onAppear {
-            if selectedAccountID == nil {
-                selectedAccountID = activeAccount?.id
-            }
-        }
         .sheet(item: $selectedGroup) { group in
             ProjectionEventGroupSheet(group: group, currency: currency)
         }
-        .task(id: "\(period.rawValue)-\(activeAccount?.id.uuidString ?? "all")-\(transactions.count)-\(bills.count)-\(accounts.count)") {
+        .task(id: "\(period.rawValue)-\(mainAccount?.id.uuidString ?? "none")-\(cycleStartDay)-\(transactions.count)-\(bills.count)-\(accounts.count)-\(goals.count)") {
             aiInsight = nil
             selectedDate = nil
             guard projection.hasSufficientData, GeminiAccount.isConfigured else { return }
@@ -98,40 +109,35 @@ struct TimeMachineDashboardView: View {
         .sensoryFeedback(.selection, trigger: period)
     }
 
-    // MARK: Account Selector (Single Account at a Time)
+    // MARK: Single Main Account Header (Configured in Accounts Page)
 
-    private var accountPicker: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(selectableAccounts) { acc in
-                    let isSelected = activeAccount?.id == acc.id
-                    Button {
-                        withAnimation(.snappy(duration: 0.22)) {
-                            selectedAccountID = acc.id
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: acc.kind.symbol)
-                                .font(.caption.weight(.semibold))
-                            Text(acc.name)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                            Text(Money.format(acc.balance, currency))
-                                .font(.caption2.monospacedDigit())
-                                .opacity(isSelected ? 0.9 : 0.7)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(isSelected ? Theme.cobalt : Theme.card, in: Capsule())
-                        .foregroundStyle(isSelected ? .white : Theme.ink)
-                        .overlay(
-                            Capsule().stroke(isSelected ? Color.clear : Theme.track, lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
+    @ViewBuilder
+    private func mainAccountBanner(_ account: Account?) -> some View {
+        if let acc = account {
+            HStack(spacing: 10) {
+                IconBadge(symbol: acc.kind.symbol, color: Theme.cobalt, size: 32)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(acc.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    Text("Main Time Machine account · Change in Accounts")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
                 }
+                Spacer(minLength: 8)
+                Text(Money.format(acc.balance, currency))
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(Theme.ink)
             }
-            .padding(.horizontal, 2)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Theme.track.opacity(0.7), lineWidth: 1)
+            )
         }
     }
 
@@ -151,7 +157,9 @@ struct TimeMachineDashboardView: View {
     private func heroSummaryCard(_ p: FinancialProjectionResult) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Projected in \(p.period.title)")
+                Text(p.period == .oneMonth
+                     ? "Projected to \(p.horizonEnd.formatted(.dateTime.day().month(.abbreviated)))"
+                     : "Projected in \(p.period.title)")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(Theme.secondaryInk)
                 Spacer()
@@ -212,13 +220,23 @@ struct TimeMachineDashboardView: View {
 
     // MARK: Interactive Projection Graph with Actual vs Projected & Event Markers
 
-    private func projectionGraphCard(_ p: FinancialProjectionResult, eventGroups: [FinancialEventGroup]) -> some View {
-        let markerGroups = Array(eventGroups.prefix(14))
+    private func projectionGraphCard(_ p: FinancialProjectionResult, graphGroups: [FinancialEventGroup]) -> some View {
+        let markerGroups = Array(graphGroups.prefix(24))
         let scrubbedPoint: ProjectionTimelinePoint? = {
             guard let sel = selectedDate else { return nil }
             let all = p.actualPoints + p.projectedPoints
             return all.min(by: { abs($0.date.timeIntervalSince(sel)) < abs($1.date.timeIntervalSince(sel)) })
         }()
+        let hoveredGroups: [FinancialEventGroup] = {
+            guard let sel = selectedDate else { return [] }
+            let tolerance: TimeInterval = (p.period == .oneMonth ? 1.5 : 4.0) * 86_400
+            let nearby = markerGroups.filter { abs($0.bucketDate.timeIntervalSince(sel)) <= tolerance }
+            guard let nearest = nearby.min(by: { abs($0.bucketDate.timeIntervalSince(sel)) < abs($1.bucketDate.timeIntervalSince(sel)) }) else {
+                return []
+            }
+            return nearby.filter { abs($0.bucketDate.timeIntervalSince(nearest.bucketDate)) <= 0.6 * 86_400 }
+        }()
+        let hoveredPrimary = hoveredGroups.first
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -226,12 +244,26 @@ struct TimeMachineDashboardView: View {
                     Text("Balance Projection")
                         .font(.headline)
                         .foregroundStyle(Theme.ink)
-                    if let pt = scrubbedPoint {
+                    if let hovered = hoveredPrimary {
+                        let eventNames = hoveredGroups
+                            .flatMap(\.events)
+                            .map(\.title)
+                        let displayName = eventNames.isEmpty ? hovered.title : eventNames.prefix(3).joined(separator: ", ")
+                        HStack(spacing: 5) {
+                            Image(systemName: hovered.symbol)
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(eventColor(hovered.primaryKind))
+                            Text("\(displayName) · \(hovered.dateLabel)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.cobalt)
+                                .lineLimit(1)
+                        }
+                    } else if let pt = scrubbedPoint {
                         Text("\(pt.isActual ? "Actual" : "Projected") · \(pt.date.formatted(.dateTime.month(.abbreviated).day().year()))")
                             .font(.caption)
                             .foregroundStyle(Theme.cobalt)
                     } else {
-                        Text("Drag across the chart to inspect dates")
+                        Text("Drag across chart or touch icons to see event names")
                             .font(.caption)
                             .foregroundStyle(Theme.secondaryInk)
                     }
@@ -241,6 +273,38 @@ struct TimeMachineDashboardView: View {
                     Text(Money.format(pt.balance, currency))
                         .font(.subheadline.weight(.bold).monospacedDigit())
                         .foregroundStyle(pt.balance < 0 ? Theme.negative : Theme.ink)
+                }
+            }
+
+            if !hoveredGroups.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(hoveredGroups) { grp in
+                            let itemNames = grp.events.map(\.title).joined(separator: " · ")
+                            Button {
+                                selectedGroup = grp
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: grp.symbol)
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(eventColor(grp.primaryKind))
+                                    Text(itemNames.isEmpty ? grp.title : itemNames)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Theme.ink)
+                                        .lineLimit(1)
+                                    if grp.totalAmount > 0 {
+                                        Text(Money.format(grp.totalSignedImpact != 0 ? grp.totalSignedImpact : grp.totalAmount, currency, signed: grp.totalSignedImpact != 0))
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                            .foregroundStyle(grp.totalSignedImpact > 0 ? Theme.positive : Theme.negative)
+                                    }
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Theme.track.opacity(0.65), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
             }
 
@@ -305,8 +369,9 @@ struct TimeMachineDashboardView: View {
                             .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
                     }
 
-                    // Grouped event category icons plotted on the projected curve (daily for 1M, weekly for 3M/6M/1Y)
+                    // Separate category icons plotted on the projected curve (daily for 1M, weekly for 3M/6M/1Y)
                     ForEach(markerGroups) { grp in
+                        let isHighlighted = hoveredGroups.contains(where: { $0.id == grp.id })
                         if let nearest = p.projectedPoints.min(by: { abs($0.date.timeIntervalSince(grp.bucketDate)) < abs($1.date.timeIntervalSince(grp.bucketDate)) }) {
                             PointMark(
                                 x: .value("Date", grp.bucketDate),
@@ -316,12 +381,16 @@ struct TimeMachineDashboardView: View {
                                 ZStack {
                                     Circle()
                                         .fill(eventColor(grp.primaryKind))
-                                        .frame(width: 22, height: 22)
-                                        .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
+                                        .frame(width: isHighlighted ? 26 : 22, height: isHighlighted ? 26 : 22)
+                                        .overlay(
+                                            Circle().stroke(Color.white.opacity(isHighlighted ? 0.95 : 0), lineWidth: 2)
+                                        )
+                                        .shadow(color: .black.opacity(isHighlighted ? 0.28 : 0.15), radius: isHighlighted ? 4 : 2, y: 1)
                                     Image(systemName: grp.symbol)
-                                        .font(.system(size: 10, weight: .bold))
+                                        .font(.system(size: isHighlighted ? 11 : 10, weight: .bold))
                                         .foregroundStyle(.white)
                                 }
+                                .animation(.snappy(duration: 0.16), value: isHighlighted)
                             }
                         }
                     }
@@ -361,7 +430,7 @@ struct TimeMachineDashboardView: View {
                     }
                     Spacer()
                     if !markerGroups.isEmpty {
-                        Text("\(eventGroups.count) groups · \(period == .oneMonth ? "Daily" : "Weekly")")
+                        Text("\(graphGroups.count) markers · \(p.period == .oneMonth ? "Daily" : "Weekly")")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(Theme.secondaryInk)
                     }
@@ -483,7 +552,7 @@ struct TimeMachineDashboardView: View {
                     Text("Upcoming Financial Events")
                         .font(.headline)
                         .foregroundStyle(Theme.ink)
-                    Text(period == .oneMonth ? "Grouped by category per day" : "Grouped by category per week")
+                    Text(period == .oneMonth ? "All bill categories grouped per day" : "All bill categories grouped per week")
                         .font(.caption2)
                         .foregroundStyle(Theme.secondaryInk)
                 }

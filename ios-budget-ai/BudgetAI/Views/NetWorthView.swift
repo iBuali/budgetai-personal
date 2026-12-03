@@ -10,10 +10,20 @@ struct NetWorthView: View {
     @Query(sort: \NetWorthSnapshot.day) private var snapshots: [NetWorthSnapshot]
     @AppStorage(Keys.currency) private var currency = "BHD"
     @AppStorage(Keys.netWorthChartExcludedAccounts) private var chartExcludedRaw = ""
+    @AppStorage(Keys.timeMachineMainAccountID) private var timeMachineMainAccountIDRaw = ""
     @State private var editing: Account?
     @State private var showNew = false
     @State private var showChartAccountsPicker = false
     @State private var didOpenInitialAccount = false
+
+    private var effectiveMainTimeMachineID: UUID? {
+        if let chosen = UUID(uuidString: timeMachineMainAccountIDRaw),
+           accounts.contains(where: { $0.id == chosen && !$0.kind.isLiability }) {
+            return chosen
+        }
+        return accounts.first(where: { $0.kind == .bank })?.id
+            ?? accounts.first(where: { $0.kind.isLiquid })?.id
+    }
 
     private var finance: Finance { Finance(transactions: [], accounts: accounts) }
 
@@ -105,6 +115,7 @@ struct NetWorthView: View {
     private func accountRow(_ account: Account) -> some View {
         let isExcluded = !account.includeInNetWorth
         let isLoanPaid = account.kind == .loan && account.isLoanInstallmentPaidForCurrentCycle()
+        let isTimeMachineMain = (account.id == effectiveMainTimeMachineID)
         return Button { editing = account } label: {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 12) {
@@ -120,6 +131,14 @@ struct NetWorthView: View {
                                 .foregroundStyle(isExcluded ? Theme.secondaryInk : Theme.ink)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
+                            if isTimeMachineMain {
+                                Label("Main", systemImage: "clock.arrow.2.circlepath")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(Theme.cobalt)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Theme.cobaltSoft, in: Capsule())
+                            }
                             if isExcluded {
                                 Image(systemName: "eye.slash.fill")
                                     .font(.system(size: 10, weight: .semibold))
@@ -186,6 +205,18 @@ struct NetWorthView: View {
                 )
             }
             .tint(Theme.cobalt)
+
+            if account.kind.isLiquid && account.id != effectiveMainTimeMachineID {
+                Button {
+                    withAnimation(.snappy) {
+                        timeMachineMainAccountIDRaw = account.id.uuidString
+                        Ledger.notifyDataChanged()
+                    }
+                } label: {
+                    Label("Time Machine", systemImage: "clock.arrow.2.circlepath")
+                }
+                .tint(Color(hex: 0x6D4AE0))
+            }
         }
         .swipeActions {
             Button(role: .destructive) {
@@ -258,6 +289,7 @@ struct AccountEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Query(sort: \Account.createdAt) private var allAccounts: [Account]
     @AppStorage(Keys.currency) private var currency = "BHD"
+    @AppStorage(Keys.timeMachineMainAccountID) private var timeMachineMainAccountIDRaw = ""
     @State private var name = ""
     @State private var kind: AccountKind = .bank
     @State private var institution = ""
@@ -270,6 +302,7 @@ struct AccountEditor: View {
     @State private var emoji = ""
     @State private var smsMatch = ""
     @State private var includeInNetWorth = true
+    @State private var isTimeMachineMain = false
     @State private var paymentDueReminder = false
     @State private var paymentDueDate = Calendar.current.date(byAdding: .day, value: 14, to: .now) ?? .now
     @State private var reminderDaysBefore = 3
@@ -371,6 +404,16 @@ struct AccountEditor: View {
                         }
                     }
                     Toggle("Include in net worth", isOn: $includeInNetWorth)
+                    if kind.isLiquid {
+                        Toggle(isOn: $isTimeMachineMain) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Main account for Time Machine")
+                                Text("FALAK Time Machine forecasts only this account")
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.secondaryInk)
+                            }
+                        }
+                    }
                 } header: {
                     if kind == .creditCard {
                         Text("Visa Card Balance")
@@ -481,6 +524,7 @@ struct AccountEditor: View {
                 emoji = account.emoji
                 smsMatch = account.smsMatch
                 includeInNetWorth = account.includeInNetWorth
+                isTimeMachineMain = (account.id.uuidString == timeMachineMainAccountIDRaw)
                 paymentDueReminder = account.paymentDueReminder
                 paymentDueDate = account.paymentDueDate
                 reminderDaysBefore = account.paymentReminderDaysBefore
@@ -532,6 +576,15 @@ struct AccountEditor: View {
         target.paymentDueReminder = kind.isLiability && paymentDueReminder
         target.paymentDueDate = paymentDueDate
         target.paymentReminderDaysBefore = reminderDaysBefore
+        if target.kind.isLiquid {
+            if isTimeMachineMain {
+                timeMachineMainAccountIDRaw = target.id.uuidString
+            } else if timeMachineMainAccountIDRaw == target.id.uuidString {
+                timeMachineMainAccountIDRaw = ""
+            }
+        } else if timeMachineMainAccountIDRaw == target.id.uuidString {
+            timeMachineMainAccountIDRaw = ""
+        }
         let trimmedMatch = target.smsMatch.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedMatch.isEmpty {
             let txs = (try? context.fetch(FetchDescriptor<MoneyTransaction>())) ?? []

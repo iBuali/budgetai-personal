@@ -202,7 +202,76 @@ enum InsightsAIService {
         return (clean?.isEmpty == false) ? clean : nil
     }
 
+    static func checkWishlistItemPrice(_ item: WishlistItem, currency: String) async -> Double? {
+        var fetchedPrice: Double? = nil
+        var fetchedTitle: String? = nil
+        var pageSnippet = ""
+
+        if let urlStr = item.productURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !urlStr.isEmpty,
+           let url = normalizedURL(from: urlStr) {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile", forHTTPHeaderField: "User-Agent")
+
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode),
+               let html = String(data: data.prefix(200_000), encoding: .utf8) ?? String(data: data.prefix(200_000), encoding: .isoLatin1) {
+                fetchedTitle = extractMetaContent(in: html, keys: ["og:title", "twitter:title"]) ?? extractHTMLTitle(in: html)
+                fetchedPrice = extractPriceFromHTML(in: html)
+                pageSnippet = stripHTMLTags(in: html).prefix(1800).description
+            }
+        }
+
+        if GeminiAccount.isConfigured, let client = try? GeminiAccount.client() {
+            let schema: [String: Any] = [
+                "type": "OBJECT",
+                "properties": [
+                    "verifiedPrice": ["type": "NUMBER", "nullable": true],
+                    "isConfident": ["type": "BOOLEAN"]
+                ],
+                "required": ["isConfident"]
+            ]
+            let prompt = """
+            Check the current selling price for this tracked wishlist item in currency \(currency).
+            Item name: \(item.name)
+            Tracked price: \(String(format: "%.3f", item.currentPrice)) \(currency)
+            Product URL: \(item.productURL ?? "none")
+            Fetched page title: \(fetchedTitle ?? "none")
+            Fetched page meta/JSON-LD price: \(fetchedPrice.map { String(format: "%.3f", $0) } ?? "none")
+            Fetched page text excerpt:
+            \(pageSnippet.isEmpty ? "none" : pageSnippet)
+
+            CRITICAL RULES:
+            - Never guess or invent a price drop.
+            - If fetched page price or fetched page text clearly shows the live current price, return that numeric price in verifiedPrice and isConfident = true.
+            - If no reliable live price is present or uncertain, set verifiedPrice = null and isConfident = false.
+            """
+            if let reply = try? await client.generate(system: nil, turns: [GeminiTurn(isUser: true, text: prompt)], schema: schema, temperature: 0.05),
+               let obj = try? GeminiClient.decodeObject(reply),
+               let confident = obj["isConfident"] as? Bool,
+               confident,
+               let aiPrice = (obj["verifiedPrice"] as? NSNumber)?.doubleValue,
+               aiPrice > 0 {
+                return aiPrice
+            }
+        }
+
+        if let fetchedPrice, fetchedPrice > 0 {
+            return fetchedPrice
+        }
+        return nil
+    }
+
     // MARK: - Private HTML Parsing Helpers
+
+    private static func stripHTMLTags(in html: String) -> String {
+        html.replacingOccurrences(of: "(?is)<script[^>]*>.*?</script>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<style[^>]*>.*?</style>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?is)<[^>]+>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     private static func normalizedURL(from text: String) -> URL? {
         let lower = text.lowercased()
@@ -266,5 +335,79 @@ enum InsightsAIService {
             .replacingOccurrences(of: "&apos;", with: "'")
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
+    }
+}
+
+/// Runs daily AI/URL price checks across tracked Wishlist items, notifies immediately on drops,
+/// and surfaces resulting alerts inside Insights & Alerts + Home.
+enum WishlistPriceMonitor {
+    static let lastCheckKey = "falak.insights.wishlist.lastDailyPriceCheck.v1"
+    @MainActor private static var isChecking = false
+
+    static func lastCheckDate(defaults: UserDefaults = .standard) -> Date? {
+        let ts = defaults.double(forKey: lastCheckKey)
+        return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+    }
+
+    static func isDailyCheckDue(now: Date = Date(), defaults: UserDefaults = .standard) -> Bool {
+        guard let last = lastCheckDate(defaults: defaults) else { return true }
+        return !Calendar.current.isDate(last, inSameDayAs: now)
+    }
+
+    /// Checks all tracked wishlist prices once per calendar day (or immediately when `force == true`).
+    /// Returns the number of items whose price dropped.
+    @MainActor
+    @discardableResult
+    static func checkDailyPricesIfNeeded(
+        wishlistStore: WishlistStore = .shared,
+        currency: String = AppSettings.currency,
+        force: Bool = false,
+        notifyOnDrop: Bool = true,
+        defaults: UserDefaults = .standard,
+        now: Date = Date(),
+        fetcher: ((WishlistItem, String) async -> Double?)? = nil
+    ) async -> Int {
+        guard !wishlistStore.items.isEmpty else { return 0 }
+        guard !isChecking else { return 0 }
+        guard force || isDailyCheckDue(now: now, defaults: defaults) else { return 0 }
+
+        isChecking = true
+        defer { isChecking = false }
+
+        defaults.set(now.timeIntervalSince1970, forKey: lastCheckKey)
+
+        let trackedItems = wishlistStore.items
+        var dropCount = 0
+
+        for item in trackedItems {
+            let livePrice: Double?
+            if let fetcher {
+                livePrice = await fetcher(item, currency)
+            } else {
+                livePrice = await InsightsAIService.checkWishlistItemPrice(item, currency: currency)
+            }
+
+            guard let livePrice, livePrice > 0, livePrice < item.currentPrice - 0.005 else {
+                continue
+            }
+
+            if let drop = wishlistStore.recordPriceDrop(itemID: item.id, newPrice: livePrice, at: now) {
+                dropCount += 1
+                if notifyOnDrop {
+                    let saved = Money.format(drop.oldPrice - drop.newPrice, currency)
+                    _ = await Notifier.requestAuthorization()
+                    Notifier.post(
+                        title: "Price Dropped: \(drop.itemName)",
+                        body: "Now \(Money.format(drop.newPrice, currency)) (down \(saved) from \(Money.format(drop.oldPrice, currency))).",
+                        id: drop.id
+                    )
+                }
+            }
+        }
+
+        if dropCount > 0 {
+            Ledger.notifyDataChanged()
+        }
+        return dropCount
     }
 }

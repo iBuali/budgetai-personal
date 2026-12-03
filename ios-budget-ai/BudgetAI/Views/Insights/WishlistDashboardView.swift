@@ -16,6 +16,8 @@ struct WishlistDashboardView: View {
     @State private var showAddSheet = false
     @State private var editingItem: WishlistItem? = nil
     @State private var inspectingItem: WishlistItem? = nil
+    @State private var checkingPrices = false
+    @State private var priceCheckStatus: String? = nil
 
     private let store = WishlistStore.shared
 
@@ -42,6 +44,30 @@ struct WishlistDashboardView: View {
                     }
                     .padding(.top, 48)
                 } else {
+                    if let status = priceCheckStatus {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sparkles")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.cobalt)
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(Theme.secondaryInk)
+                            Spacer()
+                        }
+                        .card(padding: 12)
+                    } else if let lastCheck = WishlistPriceMonitor.lastCheckDate() {
+                        HStack(spacing: 6) {
+                            Image(systemName: "clock.badge.checkmark")
+                                .font(.caption2)
+                                .foregroundStyle(Theme.positive)
+                            Text("AI checks prices daily · Last checked \(lastCheck.formatted(.relative(presentation: .named)))")
+                                .font(.caption2)
+                                .foregroundStyle(Theme.secondaryInk)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 4)
+                    }
+
                     ForEach(sortedItems) { item in
                         let eval = WishlistEvaluator.evaluate(item: item, finance: f, projection: projection, currency: currency)
                         Button {
@@ -62,9 +88,27 @@ struct WishlistDashboardView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
+            if !sortedItems.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await runManualPriceCheck() }
+                    } label: {
+                        if checkingPrices {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(checkingPrices)
+                    .accessibilityLabel("Check Prices Now")
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Add", systemImage: "plus") { showAddSheet = true }
             }
+        }
+        .task {
+            await WishlistPriceMonitor.checkDailyPricesIfNeeded(currency: currency)
         }
         .sheet(isPresented: $showAddSheet) {
             WishlistItemEditorSheet(existing: nil)
@@ -166,6 +210,18 @@ struct WishlistDashboardView: View {
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         } else {
             CategoryIcon(category: SpendCategory(rawValue: item.categoryRaw) ?? .shopping, size: size)
+        }
+    }
+
+    @MainActor
+    private func runManualPriceCheck() async {
+        checkingPrices = true
+        defer { checkingPrices = false }
+        let drops = await WishlistPriceMonitor.checkDailyPricesIfNeeded(currency: currency, force: true)
+        if drops > 0 {
+            priceCheckStatus = "\(drops) price drop\(drops == 1 ? "" : "s") detected and added to Insights & Alerts."
+        } else {
+            priceCheckStatus = "Checked \(store.items.count) item\(store.items.count == 1 ? "" : "s") — no price drops right now."
         }
     }
 }

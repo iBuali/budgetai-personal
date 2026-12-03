@@ -68,6 +68,14 @@ final class AppState {
             }
         }
 
+        let activeDrops = WishlistStore.shared.priceDropEvents.filter {
+            !FinancialAlertStateStore.shared.isDismissed($0.id) &&
+            !FinancialAlertStateStore.shared.isRead($0.id)
+        }
+        for drop in activeDrops {
+            parts.append("wishlist-drop-\(drop.id)")
+        }
+
         let sig = parts.joined(separator: "|")
         hasUnreadAlerts = !sig.isEmpty && sig != notificationsReadSignature
     }
@@ -144,6 +152,7 @@ struct RootView: View {
                 Ledger.recordSnapshot(context: context)
                 Ledger.refreshCardReminders(context: context)
                 ICloudBackupService.shared.performAutoBackupIfDue(context: context)
+                await WishlistPriceMonitor.checkDailyPricesIfNeeded(currency: AppSettings.currency)
                 appState.refreshAlerts(context: context)
             }
         }
@@ -156,6 +165,7 @@ struct RootView: View {
                     SMSImporter.reconcileExistingTransactions(context: context)
                     _ = Ledger.processScheduledLoanInstallments(context: context)
                     ICloudBackupService.shared.performAutoBackupIfDue(context: context)
+                    await WishlistPriceMonitor.checkDailyPricesIfNeeded(currency: AppSettings.currency)
                     appState.refreshAlerts(context: context)
                 }
             }
@@ -188,19 +198,26 @@ struct MainTabs: View {
     @State private var alertRefreshTask: Task<Void, Never>?
     @State private var drawerProgress: CGFloat = 0
     @State private var isDraggingDrawer: Bool = false
+    @State private var isSyncingDrawerState: Bool = false
 
     private let drawerWidth: CGFloat = 292
 
     private func setDrawerOpen(_ open: Bool, animated: Bool = true) {
         let target: CGFloat = open ? 1 : 0
+        isSyncingDrawerState = true
+        appState.showDrawer = open
+        isSyncingDrawerState = false
+
         if animated {
-            withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88, blendDuration: 0.1)) {
+            withAnimation(.spring(duration: 0.28, bounce: 0)) {
                 drawerProgress = target
-                appState.showDrawer = open
             }
         } else {
-            drawerProgress = target
-            appState.showDrawer = open
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                drawerProgress = target
+            }
         }
     }
 
@@ -210,50 +227,55 @@ struct MainTabs: View {
         let drawerVisible = clampedProgress > 0.001
 
         ZStack(alignment: .leading) {
-            // Main tabbed interface — isolated in MainTabBarHost so drawer/popover state never re-diffs TabView
+            // Main tabbed interface stays stationary underneath while the drawer slides over it
             MainTabBarHost(tab: $state.tab)
-                .offset(x: clampedProgress * drawerWidth)
                 .allowsHitTesting(!drawerVisible)
+                .zIndex(0)
 
-            if drawerVisible {
-                Color.black.opacity(0.28 * clampedProgress)
-                    .ignoresSafeArea()
-                    .offset(x: clampedProgress * drawerWidth)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        setDrawerOpen(false)
-                    }
-                    .zIndex(10)
-            }
+            // Dimming scrim over the stationary main screen
+            Color.black.opacity(0.32 * clampedProgress)
+                .ignoresSafeArea()
+                .allowsHitTesting(drawerVisible)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    setDrawerOpen(false)
+                }
+                .zIndex(10)
 
-            // Interactive push-in side drawer (tracks finger 1:1 and can be held mid-drag)
-            if drawerVisible {
-                SideMenuDrawer(
-                    onOpenAccounts: {
-                        setDrawerOpen(false)
-                        appState.tab = .accounts
-                    },
-                    onOpenDestination: { dest in
-                        setDrawerOpen(false)
-                        drawerDestination = dest
-                    },
-                    onOpenSettings: {
-                        setDrawerOpen(false)
-                        appState.showSettings = true
-                    }
-                )
-                .offset(x: (clampedProgress - 1) * drawerWidth)
-                .zIndex(11)
-            }
+            // Keep drawer mounted and smoothly slide above the main screen without mount/unmount flicker
+            SideMenuDrawer(
+                onOpenAccounts: {
+                    setDrawerOpen(false)
+                    appState.tab = .accounts
+                },
+                onOpenDestination: { dest in
+                    setDrawerOpen(false)
+                    drawerDestination = dest
+                },
+                onOpenSettings: {
+                    setDrawerOpen(false)
+                    appState.showSettings = true
+                },
+                shadowProgress: clampedProgress
+            )
+            .offset(x: (clampedProgress - 1) * drawerWidth)
+            .allowsHitTesting(drawerVisible)
+            .accessibilityHidden(!drawerVisible)
+            .zIndex(11)
 
-            // Native UIKit pan recognizer: yields completely to NavigationStack swipe-back on pushed pages
+            // Native UIKit pan recognizer: drags the menu over the screen cleanly and yields to pushed back-swipe
             InteractiveDrawerGestureInstaller(
                 drawerWidth: drawerWidth,
                 isDrawerOpen: appState.showDrawer,
+                currentProgress: clampedProgress,
                 isBlocked: appState.showNotifications,
                 onDragChanged: { progress in
                     isDraggingDrawer = true
-                    drawerProgress = progress
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        drawerProgress = progress
+                    }
                 },
                 onDragEnded: { shouldOpen in
                     isDraggingDrawer = false
@@ -294,10 +316,10 @@ struct MainTabs: View {
         }
         .background(Theme.canvas.ignoresSafeArea())
         .onChange(of: appState.showDrawer) { _, open in
-            guard !isDraggingDrawer else { return }
+            guard !isDraggingDrawer, !isSyncingDrawerState else { return }
             let target: CGFloat = open ? 1 : 0
             if abs(drawerProgress - target) > 0.001 {
-                withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88, blendDuration: 0.1)) {
+                withAnimation(.spring(duration: 0.28, bounce: 0)) {
                     drawerProgress = target
                 }
             }
@@ -360,6 +382,7 @@ private struct MainTabBarHost: View {
 private struct InteractiveDrawerGestureInstaller: UIViewRepresentable {
     let drawerWidth: CGFloat
     let isDrawerOpen: Bool
+    let currentProgress: CGFloat
     let isBlocked: Bool
     let onDragChanged: (CGFloat) -> Void
     let onDragEnded: (Bool) -> Void
@@ -368,6 +391,7 @@ private struct InteractiveDrawerGestureInstaller: UIViewRepresentable {
         Coordinator(
             drawerWidth: drawerWidth,
             isDrawerOpen: isDrawerOpen,
+            currentProgress: currentProgress,
             isBlocked: isBlocked,
             onDragChanged: onDragChanged,
             onDragEnded: onDragEnded
@@ -385,6 +409,7 @@ private struct InteractiveDrawerGestureInstaller: UIViewRepresentable {
     func updateUIView(_ uiView: AnchorView, context: Context) {
         context.coordinator.drawerWidth = drawerWidth
         context.coordinator.isDrawerOpen = isDrawerOpen
+        context.coordinator.currentProgress = currentProgress
         context.coordinator.isBlocked = isBlocked
         context.coordinator.onDragChanged = onDragChanged
         context.coordinator.onDragEnded = onDragEnded
@@ -416,6 +441,7 @@ private struct InteractiveDrawerGestureInstaller: UIViewRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var drawerWidth: CGFloat
         var isDrawerOpen: Bool
+        var currentProgress: CGFloat
         var isBlocked: Bool
         var onDragChanged: (CGFloat) -> Void
         var onDragEnded: (Bool) -> Void
@@ -427,12 +453,14 @@ private struct InteractiveDrawerGestureInstaller: UIViewRepresentable {
         init(
             drawerWidth: CGFloat,
             isDrawerOpen: Bool,
+            currentProgress: CGFloat,
             isBlocked: Bool,
             onDragChanged: @escaping (CGFloat) -> Void,
             onDragEnded: @escaping (Bool) -> Void
         ) {
             self.drawerWidth = drawerWidth
             self.isDrawerOpen = isDrawerOpen
+            self.currentProgress = currentProgress
             self.isBlocked = isBlocked
             self.onDragChanged = onDragChanged
             self.onDragEnded = onDragEnded
@@ -473,7 +501,7 @@ private struct InteractiveDrawerGestureInstaller: UIViewRepresentable {
                 // so mid-screen leading swipe actions (e.g. Exclude/Include account, Approve/Keep) always work.
                 guard velocity.x > 0 else { return false }
                 let loc = pan.location(in: window)
-                guard loc.x <= 32 else { return false }
+                guard loc.x <= 36 else { return false }
                 // Yield completely to NavigationStack swipe-back on pushed screens & any presented sheet
                 if Self.hasActivePushedScreen(from: window.rootViewController) {
                     return false
@@ -496,7 +524,7 @@ private struct InteractiveDrawerGestureInstaller: UIViewRepresentable {
             guard let window = attachedWindow, drawerWidth > 0 else { return }
             switch pan.state {
             case .began:
-                startProgress = isDrawerOpen ? 1 : 0
+                startProgress = currentProgress
             case .changed:
                 let delta = pan.translation(in: window).x / drawerWidth
                 let progress = min(1, max(0, startProgress + delta))
@@ -560,6 +588,7 @@ private struct SideMenuDrawer: View {
     let onOpenAccounts: () -> Void
     let onOpenDestination: (DrawerDestination) -> Void
     let onOpenSettings: () -> Void
+    let shadowProgress: CGFloat
 
     private var initials: String {
         let parts = userName.split(separator: " ").prefix(2)
@@ -647,7 +676,7 @@ private struct SideMenuDrawer: View {
         .frame(width: 292)
         .frame(maxHeight: .infinity)
         .background(Theme.canvas.ignoresSafeArea())
-        .shadow(color: .black.opacity(0.14), radius: 20, x: 6)
+        .shadow(color: .black.opacity(0.18 * shadowProgress), radius: 18, x: 4)
     }
 
     private func drawerRow(title: String, symbol: String, action: @escaping () -> Void) -> some View {

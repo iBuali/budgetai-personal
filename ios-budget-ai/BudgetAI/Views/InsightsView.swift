@@ -56,23 +56,30 @@ struct InsightsView: View {
     }
 
     private func recomputeSummaryBadges() {
-        let finance = Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
-        let previewProjection = FinancialProjectionEngine.project(finance: finance, period: .threeMonths, currency: currency)
+        let fullFinance = Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
+        let mainAccount = FinancialProjectionEngine.resolveMainAccount(from: accounts)
+        let scopedFinance = mainAccount.map {
+            FinancialProjectionEngine.scopedFinance(for: $0, transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
+        } ?? fullFinance
+        let visaTxs = mainAccount.map {
+            FinancialProjectionEngine.scopedVisaTransactions(for: $0, transactions: transactions, accounts: accounts)
+        } ?? []
+        let previewProjection = FinancialProjectionEngine.project(finance: scopedFinance, period: .oneMonth, currency: currency, visaTransactions: visaTxs)
         let activeAlerts = FinancialAlertsEngine.generate(
-            finance: finance,
+            finance: fullFinance,
             projection: previewProjection,
             wishlistItems: wishlistStore.items,
             currency: currency
         ).filter { !alertStateStore.isDismissed($0.id) }
         let unreadAlertsCount = activeAlerts.filter { !alertStateStore.isRead($0.id) }.count
         let readyWishlistCount = wishlistStore.items.filter { item in
-            let eval = WishlistEvaluator.evaluate(item: item, finance: finance, projection: previewProjection, currency: currency)
+            let eval = WishlistEvaluator.evaluate(item: item, finance: fullFinance, projection: previewProjection, currency: currency)
             return eval.suitability == .goodTimeToBuy || item.hasReachedTargetPrice
         }.count
 
         badges = SummaryBadges(
             timeMachineBadge: previewProjection.hasSufficientData
-                ? "3M: \(Money.format(previewProjection.projectedEndBalance, currency))"
+                ? "1M: \(Money.format(previewProjection.projectedEndBalance, currency))"
                 : "Forecast Ready",
             timeMachineSeverity: previewProjection.primaryInsight.severity,
             wishlistBadge: wishlistStore.items.isEmpty

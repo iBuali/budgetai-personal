@@ -17,11 +17,13 @@ struct BudgetsView: View {
     @State private var editingGoal: SavingsGoal?
     @State private var showNewGoal = false
     @State private var expandedBudgets: Set<UUID> = []
+    @State private var expandedGoals: Set<UUID> = []
     @State private var showMonthStrip = false
     @State private var cachedInterval: DateInterval = Cycle.interval(containing: .now)
     @State private var cachedSpentByCategory: [String: Double] = [:]
     @State private var cachedGoalCycleTotals: [UUID: Double] = [:]
     @State private var cachedGoalAllTimeTotals: [UUID: Double] = [:]
+    @State private var cachedGoalTransactions: [UUID: [MoneyTransaction]] = [:]
     @State private var cachedTotalBudget: Double = 0
     @State private var cachedDaysLeft: Int = 0
     @State private var lastSnapshotKey: Int? = nil
@@ -46,15 +48,18 @@ struct BudgetsView: View {
         cachedSpentByCategory = f.spendingTotalsByCategory(in: interval)
         var cycleTotals: [UUID: Double] = [:]
         var allTimeTotals: [UUID: Double] = [:]
+        var txsByGoal: [UUID: [MoneyTransaction]] = [:]
         for tx in transactions where !tx.isPending {
             guard let gid = tx.goalID, tx.amount > 0 else { continue }
             allTimeTotals[gid, default: 0] += tx.amount
+            txsByGoal[gid, default: []].append(tx)
             if interval.contains(tx.date) {
                 cycleTotals[gid, default: 0] += tx.amount
             }
         }
         cachedGoalCycleTotals = cycleTotals
         cachedGoalAllTimeTotals = allTimeTotals
+        cachedGoalTransactions = txsByGoal
         cachedTotalBudget = f.totalBudget
         cachedDaysLeft = f.daysLeftInMonth
         lastSnapshotKey = key
@@ -152,6 +157,7 @@ struct BudgetsView: View {
             .sheet(item: $editingGoal) { GoalSheet(goal: $0) }
             .sheet(isPresented: $showNewGoal) { GoalSheet(goal: nil) }
             .sensoryFeedback(.selection, trigger: expandedBudgets)
+            .sensoryFeedback(.selection, trigger: expandedGoals)
             .sensoryFeedback(.selection, trigger: monthOffset)
         }
     }
@@ -355,95 +361,194 @@ struct BudgetsView: View {
                     : linkedInCycle
                 let monthlyRatio = hasCommitment ? min(monthlyPaid / goal.monthlyCommitment, 1.0) : effectiveProgress
                 let monthlyPct = hasCommitment ? Int((monthlyPaid / goal.monthlyCommitment) * 100) : Int(effectiveProgress * 100)
+                let isExpanded = expandedGoals.contains(goal.id)
+                let goalTxs = cachedGoalTransactions[goal.id] ?? []
 
-                Button { editingGoal = goal } label: {
+                VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 12) {
-                        IconBadge(symbol: goal.symbol, color: (hasCommitment && monthlyPaid >= goal.monthlyCommitment) || effectiveComplete ? Theme.positive : Theme.cobalt)
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(alignment: .top) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(goal.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Theme.ink)
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.85)
-                                    if hasCommitment {
-                                        Text("Total: \(Money.format(effectiveSaved, currency, decimals: 0)) / \(Money.number(goal.target, decimals: 0))")
-                                            .font(.caption2)
-                                            .foregroundStyle(Theme.secondaryInk)
-                                    } else {
-                                        Text("Target: \(goal.targetDate.formatted(.dateTime.month(.abbreviated).year()))")
-                                            .font(.caption2)
-                                            .foregroundStyle(Theme.secondaryInk)
-                                    }
+                        Button {
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.82, blendDuration: 0.12)) {
+                                if isExpanded {
+                                    expandedGoals.remove(goal.id)
+                                } else {
+                                    expandedGoals.insert(goal.id)
                                 }
-                                Spacer(minLength: 8)
-                                HStack(spacing: 0) {
-                                    if hasCommitment {
-                                        Text(Money.format(monthlyPaid, currency, decimals: 0))
-                                            .fontWeight(.semibold)
-                                            .foregroundStyle(Theme.ink)
-                                            .animatedNumber(monthlyPaid)
-                                        Text(" / \(Money.number(goal.monthlyCommitment, decimals: 0))")
-                                            .foregroundStyle(Theme.secondaryInk)
-                                            .animatedNumber(goal.monthlyCommitment)
-                                        Text(" · \(monthlyPct)%")
-                                            .foregroundStyle(monthlyPaid >= goal.monthlyCommitment ? Theme.positive : Theme.secondaryInk)
-                                            .animatedNumber(Double(monthlyPct))
-                                    } else {
-                                        Text(Money.format(effectiveSaved, currency, decimals: 0))
-                                            .fontWeight(.semibold)
-                                            .foregroundStyle(Theme.ink)
-                                            .animatedNumber(effectiveSaved)
-                                        Text(" / \(Money.number(goal.target, decimals: 0))")
-                                            .foregroundStyle(Theme.secondaryInk)
-                                            .animatedNumber(goal.target)
-                                        Text(" · \(monthlyPct)%")
-                                            .foregroundStyle(effectiveComplete ? Theme.positive : Theme.secondaryInk)
-                                            .animatedNumber(Double(monthlyPct))
-                                    }
-                                }
-                                .font(.footnote.monospacedDigit())
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .layoutPriority(1)
                             }
-
-                            ProgressBar(
-                                progress: hasCommitment ? monthlyRatio : effectiveProgress,
-                                color: (hasCommitment && monthlyPaid >= goal.monthlyCommitment) || effectiveComplete ? Theme.positive : Theme.cobalt
-                            )
-
-                            let showPaidBadge = hasCommitment && monthlyPaid >= goal.monthlyCommitment
-                            let showLinkedBadge = linkedAcc != nil || linkedSuffix != nil
-                            if showPaidBadge || showLinkedBadge {
-                                HStack(spacing: 8) {
-                                    if showPaidBadge {
-                                        Label("Monthly commitment paid", systemImage: "checkmark.circle.fill")
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(Theme.positive)
-                                    }
-                                    Spacer(minLength: 4)
-                                    if showLinkedBadge {
-                                        Label(
-                                            linkedSuffix.map { "••\($0)" } ?? (linkedAcc?.name ?? "Linked"),
-                                            systemImage: "link"
-                                        )
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(Theme.cobalt)
+                        } label: {
+                            HStack(spacing: 12) {
+                                IconBadge(symbol: goal.symbol, color: (hasCommitment && monthlyPaid >= goal.monthlyCommitment) || effectiveComplete ? Theme.positive : Theme.cobalt)
+                                    .scaleEffect(isExpanded ? 1.04 : 1.0)
+                                    .animation(.spring(response: 0.35, dampingFraction: 0.7), value: isExpanded)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(alignment: .top) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(goal.name)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(Theme.ink)
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.85)
+                                            if hasCommitment {
+                                                Text("Total: \(Money.format(effectiveSaved, currency, decimals: 0)) / \(Money.number(goal.target, decimals: 0))")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(Theme.secondaryInk)
+                                            } else {
+                                                Text("Target: \(goal.targetDate.formatted(.dateTime.month(.abbreviated).year()))")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(Theme.secondaryInk)
+                                            }
+                                        }
+                                        Spacer(minLength: 8)
+                                        HStack(spacing: 0) {
+                                            if hasCommitment {
+                                                Text(Money.format(monthlyPaid, currency, decimals: 0))
+                                                    .fontWeight(.semibold)
+                                                    .foregroundStyle(Theme.ink)
+                                                    .animatedNumber(monthlyPaid)
+                                                Text(" / \(Money.number(goal.monthlyCommitment, decimals: 0))")
+                                                    .foregroundStyle(Theme.secondaryInk)
+                                                    .animatedNumber(goal.monthlyCommitment)
+                                                Text(" · \(monthlyPct)%")
+                                                    .foregroundStyle(monthlyPaid >= goal.monthlyCommitment ? Theme.positive : Theme.secondaryInk)
+                                                    .animatedNumber(Double(monthlyPct))
+                                            } else {
+                                                Text(Money.format(effectiveSaved, currency, decimals: 0))
+                                                    .fontWeight(.semibold)
+                                                    .foregroundStyle(Theme.ink)
+                                                    .animatedNumber(effectiveSaved)
+                                                Text(" / \(Money.number(goal.target, decimals: 0))")
+                                                    .foregroundStyle(Theme.secondaryInk)
+                                                    .animatedNumber(goal.target)
+                                                Text(" · \(monthlyPct)%")
+                                                    .foregroundStyle(effectiveComplete ? Theme.positive : Theme.secondaryInk)
+                                                    .animatedNumber(Double(monthlyPct))
+                                            }
+                                        }
+                                        .font(.footnote.monospacedDigit())
                                         .lineLimit(1)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(Theme.cobalt.opacity(0.12), in: Capsule())
+                                        .minimumScaleFactor(0.75)
+                                        .layoutPriority(1)
                                     }
+
+                                    ProgressBar(
+                                        progress: hasCommitment ? monthlyRatio : effectiveProgress,
+                                        color: (hasCommitment && monthlyPaid >= goal.monthlyCommitment) || effectiveComplete ? Theme.positive : Theme.cobalt
+                                    )
+
+                                    let showPaidBadge = hasCommitment && monthlyPaid >= goal.monthlyCommitment
+                                    let showLinkedBadge = linkedAcc != nil || linkedSuffix != nil
+                                    if showPaidBadge || showLinkedBadge {
+                                        HStack(spacing: 8) {
+                                            if showPaidBadge {
+                                                Label("Monthly commitment paid", systemImage: "checkmark.circle.fill")
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(Theme.positive)
+                                            }
+                                            Spacer(minLength: 4)
+                                            if showLinkedBadge {
+                                                Label(
+                                                    linkedSuffix.map { "••\($0)" } ?? (linkedAcc?.name ?? "Linked"),
+                                                    systemImage: "link"
+                                                )
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(Theme.cobalt)
+                                                .lineLimit(1)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(Theme.cobalt.opacity(0.12), in: Capsule())
+                                            }
+                                        }
+                                    }
+                                }
+                                Image(systemName: "chevron.down")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(isExpanded ? Theme.cobalt : Color(uiColor: .tertiaryLabel))
+                                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                                    .animation(.spring(response: 0.38, dampingFraction: 0.72), value: isExpanded)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressableStyle())
+
+                        Button {
+                            editingGoal = goal
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.cobalt)
+                                .frame(width: 30, height: 30)
+                                .background(Theme.cobaltSoft, in: Circle())
+                        }
+                        .buttonStyle(PressableStyle())
+                        .accessibilityLabel("Edit \(goal.name)")
+                    }
+                    .zIndex(1)
+
+                    if isExpanded {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if goalTxs.isEmpty {
+                                Text("No transactions linked to this goal yet.")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                ForEach(goalTxs) { tx in
+                                    NavigationLink {
+                                        TransactionDetailView(tx: tx)
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            IconBadge(
+                                                symbol: tx.isTransfer ? "arrow.left.arrow.right" : tx.displayCategory.symbol,
+                                                color: tx.isTransfer ? SpendCategory.internalTransferColor : tx.displayCategory.color,
+                                                size: 28
+                                            )
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(tx.merchant)
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(Theme.ink)
+                                                    .lineLimit(1)
+                                                Text(tx.date.formatted(.dateTime.day().month(.abbreviated).year()))
+                                                    .font(.caption2)
+                                                    .foregroundStyle(Theme.secondaryInk)
+                                            }
+                                            Spacer(minLength: 8)
+                                            Text("+\(Money.format(tx.amount, currency))")
+                                                .font(.caption.weight(.semibold).monospacedDigit())
+                                                .foregroundStyle(Theme.positive)
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
                         }
-                        Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                        .padding(.vertical, 10)
+                        .padding(.horizontal, 12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Theme.track.opacity(0.38))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .stroke(Theme.cobalt.opacity(0.12), lineWidth: 1)
+                                )
+                        )
+                        .clipped()
+                        .zIndex(0)
+                        .transition(
+                            .asymmetric(
+                                insertion: .opacity
+                                    .combined(with: .scale(scale: 0.96, anchor: .top))
+                                    .combined(with: .offset(y: -6)),
+                                removal: .opacity
+                                    .combined(with: .scale(scale: 0.97, anchor: .top))
+                                    .combined(with: .offset(y: -4))
+                            )
+                        )
                     }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .padding(.vertical, 2)
             }
         }
         .card()

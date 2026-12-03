@@ -6,7 +6,8 @@ import Testing
 @MainActor
 struct InsightsProjectionTests {
 
-    private func makeSampleFinance(now: Date = .now) -> Finance {
+    private func makeSampleFinance(now fixedNow: Date? = nil) -> Finance {
+        let now = fixedNow ?? Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 11, day: 15, hour: 12))!
         let bank = Account(name: "Main Bank", kind: .bank, institution: "BisB", balance: 600.0)
         let loan = Account(name: "Car Loan", kind: .loan, institution: "BisB", balance: 1200.0)
         loan.loanMonthlyInstallment = 120.0
@@ -40,7 +41,7 @@ struct InsightsProjectionTests {
     }
 
     @Test func projectionEngineCoversAllFourPeriodsAndIncludesRealEvents() {
-        let now = Date()
+        let now = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 11, day: 15, hour: 12))!
         let finance = makeSampleFinance(now: now)
 
         for period in ForecastPeriod.allCases {
@@ -211,5 +212,131 @@ struct InsightsProjectionTests {
         #expect(threeMonthGroups.first?.isWeeklyBucket == true)
         #expect(threeMonthGroups.first?.events.count == 2)
         #expect(abs((threeMonthGroups.first?.totalSignedImpact ?? 0) - (-40.0)) < 0.001)
+
+        // When mergeCategoriesUnderBills == true (Upcoming Financial Events list),
+        // distinct bill/subscription categories collapse into one "Bills & Subscriptions" group,
+        // while mergeCategoriesUnderBills == false (Graph) keeps each category separate!
+        let subEv = FinancialProjectionEvent(id: "s1", title: "Netflix", date: dec2, amount: 5, signedImpact: -5, kind: .upcomingBill, accountOrCategory: "Subscriptions", explanation: "Sub", isConfirmed: true)
+        let billEv = FinancialProjectionEvent(id: "b3", title: "EWA", date: dec2, amount: 20, signedImpact: -20, kind: .upcomingBill, accountOrCategory: "Bills & Utilities", explanation: "Bill", isConfirmed: true)
+        let separateGraph = FinancialProjectionEngine.groupEvents([subEv, billEv], period: .oneMonth, calendar: cal, mergeCategoriesUnderBills: false)
+        #expect(separateGraph.count == 2)
+        let mergedList = FinancialProjectionEngine.groupEvents([subEv, billEv], period: .oneMonth, calendar: cal, mergeCategoriesUnderBills: true)
+        #expect(mergedList.count == 1)
+        #expect(mergedList.first?.title == "Bills & Subscriptions")
+    }
+
+    @Test func timeMachineUsesCycleDayNetSalaryVisaAndTenPercentSeasonalExpense() {
+        let cal = Calendar(identifier: .gregorian)
+        let prevCycle = UserDefaults.standard.integer(forKey: Keys.cycleStartDay)
+        defer { UserDefaults.standard.set(prevCycle, forKey: Keys.cycleStartDay) }
+        UserDefaults.standard.set(22, forKey: Keys.cycleStartDay)
+
+        // Dec 3 -> next cycle day (Dec 22) = 19 days for 1 Month
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 12))!
+        let mainAcc = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 1000.0)
+        let visa = Account(name: "Visa", kind: .creditCard, institution: "BisB", balance: 200.0)
+        let loan = Account(name: "Murabaha", kind: .loan, institution: "BisB", balance: 3000.0)
+        loan.loanMonthlyInstallment = 150.0
+        loan.lastLoanInstallmentPaidAt = cal.date(from: DateComponents(year: 2026, month: 11, day: 25))!
+
+        let salary = MoneyTransaction(amount: 1000.0, isIncome: true, merchant: "Salary", category: .income, date: now.addingTimeInterval(-10 * 86_400), source: .sms, accountID: mainAcc.id)
+        let shop = MoneyTransaction(amount: 100.0, isIncome: false, merchant: "Mall", category: .shopping, date: now.addingTimeInterval(-5 * 86_400), source: .sms, accountID: mainAcc.id)
+        let visaTx = MoneyTransaction(amount: 120.0, isIncome: false, merchant: "Amazon", category: .shopping, date: now.addingTimeInterval(-4 * 86_400), source: .sms, accountID: visa.id)
+        let bill = Bill(name: "Internet", amount: 25.0, category: .bills, nextDueDate: cal.date(from: DateComponents(year: 2026, month: 12, day: 10))!, frequency: .monthly, isSubscription: false)
+
+        let scoped = FinancialProjectionEngine.scopedFinance(
+            for: mainAcc,
+            transactions: [salary, shop, visaTx],
+            accounts: [mainAcc, loan, visa],
+            budgets: [],
+            goals: [],
+            bills: [bill],
+            now: now,
+            sharedExpenseOverlay: .empty
+        )
+        let scopedVisaTxs = FinancialProjectionEngine.scopedVisaTransactions(
+            for: mainAcc,
+            transactions: [salary, shop, visaTx],
+            accounts: [mainAcc, loan, visa]
+        )
+
+        let oneMonth = FinancialProjectionEngine.project(finance: scoped, period: .oneMonth, currency: "BHD", visaTransactions: scopedVisaTxs)
+        let expectedDec22 = cal.date(from: DateComponents(year: 2026, month: 12, day: 22))!
+        #expect(cal.isDate(oneMonth.horizonEnd, inSameDayAs: expectedDec22))
+        // Est. Income/mo = Salary (1000) - Loans (150) = 850
+        #expect(abs(oneMonth.expectedMonthlyIncome - 850.0) < 0.01)
+        // Includes Visa Card Balance obligation
+        #expect(oneMonth.events.contains(where: { $0.accountOrCategory == SpendCategory.visaTransfer.title }))
+
+        // Over 6 Months (Dec 2026 -> Jun 2027), Ramadan + Eid Al-Fitr fall inside window -> 10% seasonal expense applied
+        let sixMonths = FinancialProjectionEngine.project(finance: scoped, period: .sixMonths, currency: "BHD", visaTransactions: scopedVisaTxs)
+        let seasonalEvents = sixMonths.events.filter { $0.kind == .seasonalRamadan || $0.kind == .seasonalEid }
+        #expect(!seasonalEvents.isEmpty)
+        #expect(seasonalEvents.allSatisfy { $0.signedImpact < -0.1 })
+    }
+
+    @Test func wishlistDailyPriceDropUpdatesPriceHistoryAndGeneratesAlert() async {
+        let suiteName = "falak.test.wishlist.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = WishlistStore(defaults: defaults, storageKey: "test.wishlist")
+        let day1 = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 10))!
+        let day2 = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 10))!
+
+        let item = WishlistItem(name: "AirPods Pro", productURL: "https://example.com/airpods", currentPrice: 95.0, originalPrice: 95.0, targetPrice: 75.0, createdAt: day1)
+        store.add(item)
+
+        // First daily check finds a price drop from 95 -> 80
+        let firstDrops = await WishlistPriceMonitor.checkDailyPricesIfNeeded(
+            wishlistStore: store,
+            currency: "BHD",
+            notifyOnDrop: false,
+            defaults: defaults,
+            now: day1,
+            fetcher: { _, _ in 80.0 }
+        )
+        #expect(firstDrops == 1)
+        #expect(abs((store.items.first?.currentPrice ?? 0) - 80.0) < 0.001)
+        #expect(store.priceDropEvents.count == 1)
+
+        // Second check on the same day is skipped automatically by daily guard
+        let sameDayDrops = await WishlistPriceMonitor.checkDailyPricesIfNeeded(
+            wishlistStore: store,
+            currency: "BHD",
+            notifyOnDrop: false,
+            defaults: defaults,
+            now: day1.addingTimeInterval(3600),
+            fetcher: { _, _ in 65.0 }
+        )
+        #expect(sameDayDrops == 0)
+        #expect(abs((store.items.first?.currentPrice ?? 0) - 80.0) < 0.001)
+
+        // Next day detects further drop (80 -> 72) and FinancialAlertsEngine emits a high-priority price drop alert
+        let nextDayDrops = await WishlistPriceMonitor.checkDailyPricesIfNeeded(
+            wishlistStore: store,
+            currency: "BHD",
+            notifyOnDrop: false,
+            defaults: defaults,
+            now: day2,
+            fetcher: { _, _ in 72.0 }
+        )
+        #expect(nextDayDrops == 1)
+        #expect(abs((store.items.first?.currentPrice ?? 0) - 72.0) < 0.001)
+
+        let finance = makeSampleFinance(now: day2)
+        let proj = FinancialProjectionEngine.project(finance: finance, period: .oneMonth, currency: "BHD")
+        let alerts = FinancialAlertsEngine.generate(
+            finance: finance,
+            projection: proj,
+            wishlistItems: store.items,
+            priceDropEvents: store.priceDropEvents,
+            currency: "BHD"
+        )
+        #expect(alerts.contains(where: {
+            $0.category == .wishlistOpportunity &&
+            $0.priority == .high &&
+            $0.title.contains("AirPods Pro")
+        }))
     }
 }

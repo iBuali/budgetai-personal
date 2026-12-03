@@ -158,18 +158,42 @@ struct HomeView: View {
     @AppStorage(Keys.cycleStartDay) private var cycleStartDay = 1
     @AppStorage(Keys.homeAccountOrder) private var homeAccountOrder = ""
     @AppStorage(Keys.homeHiddenAccounts) private var homeHiddenAccounts = ""
+    @AppStorage(Keys.timeMachineMainAccountID) private var timeMachineMainAccountIDRaw = ""
+    @State private var path = NavigationPath()
     @State private var showCustomizeItems = false
     @State private var billToPay: Bill?
     @State private var showStatementImport = false
+    @State private var topNewAlert: FinancialAlert? = nil
+
+    private let alertStateStore = FinancialAlertStateStore.shared
+    private let wishlistStore = WishlistStore.shared
 
     private var finance: Finance {
         Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
     }
 
+    private var homeAlertsKey: Int {
+        var hasher = Hasher()
+        hasher.combine(transactions.count)
+        hasher.combine(accounts.count)
+        hasher.combine(budgets.count)
+        hasher.combine(goals.count)
+        hasher.combine(bills.count)
+        hasher.combine(wishlistStore.items.count)
+        hasher.combine(wishlistStore.priceDropEvents.count)
+        hasher.combine(alertStateStore.readIDs.count)
+        hasher.combine(alertStateStore.dismissedIDs.count)
+        hasher.combine(currency)
+        hasher.combine(cycleStartDay)
+        hasher.combine(timeMachineMainAccountIDRaw)
+        hasher.combine(appState.dataVersion)
+        return hasher.finalize()
+    }
+
     var body: some View {
         let _ = cycleStartDay
         let f = finance
-        NavigationStack {
+        NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: 16) {
                     header(f)
@@ -181,6 +205,7 @@ struct HomeView: View {
                     )
                     financialItemsSection
                     safeCard(f)
+                    insightAlertSection
                     duplicatesBanner
                     billsSection(f)
                 }
@@ -190,6 +215,9 @@ struct HomeView: View {
             .canvasBackground()
             .navigationTitle("Home")
             .navigationBarTitleDisplayMode(.inline)
+            .task(id: homeAlertsKey) {
+                await recomputeTopAlert()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     DrawerMenuToolbarButtons()
@@ -211,6 +239,27 @@ struct HomeView: View {
                 case .netWorth: NetWorthView()
                 case .netWorthAccount(let accountID): NetWorthView(initialAccountID: accountID)
                 case .bills: BillsView()
+                case .alerts:
+                    InsightsAlertsCenterView(onAction: handleHomeAlertAction)
+                case .timeMachine:
+                    TimeMachineDashboardView(onNavigate: { insightRoute in
+                        switch insightRoute {
+                        case .timeMachine: path.append(HomeRoute.timeMachine)
+                        case .wishlist: path.append(HomeRoute.wishlist)
+                        case .alerts: path.append(HomeRoute.alerts)
+                        case .buyNow(let amount, let name): path.append(HomeRoute.buyNow(amount: amount, name: name))
+                        case .savingGoal: path.append(HomeRoute.savingGoal)
+                        case .bills: path.append(HomeRoute.bills)
+                        }
+                    })
+                case .wishlist:
+                    WishlistDashboardView(onSimulateBuyNow: { amount, name in
+                        path.append(HomeRoute.buyNow(amount: amount, name: name))
+                    })
+                case .buyNow(let amount, let name):
+                    BuyNowSimulationView(initialAmount: amount, initialName: name)
+                case .savingGoal:
+                    SavingGoalSimulationView()
                 }
             }
             .sheet(isPresented: $showCustomizeItems) {
@@ -416,6 +465,131 @@ struct HomeView: View {
     }
 
     @ViewBuilder
+    private var insightAlertSection: some View {
+        if let alert = topNewAlert {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionTitle(title: "Insights & Alerts") {
+                    NavigationLink("See all", value: HomeRoute.alerts)
+                        .font(.subheadline.weight(.medium))
+                }
+                .padding(.horizontal, 4)
+
+                NavigationLink(value: HomeRoute.alerts) {
+                    homeInsightAlertCard(alert)
+                }
+                .buttonStyle(PressableStyle())
+            }
+        }
+    }
+
+    private func homeInsightAlertCard(_ alert: FinancialAlert) -> some View {
+        let tint = homeAlertTint(alert.priority)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                IconBadge(symbol: alert.category.symbol, color: tint, size: 38)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(tint)
+                            .frame(width: 7, height: 7)
+                        Text(alert.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text(alert.priority.rawValue)
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(tint.opacity(0.14), in: Capsule())
+                            .foregroundStyle(tint)
+                    }
+                    Text(alert.explanation)
+                        .font(.caption)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 2)
+            }
+
+            if alert.amount != nil || !alert.timeframe.isEmpty {
+                HStack(spacing: 8) {
+                    if let amt = alert.amount {
+                        Text(Money.format(amt, currency))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(Theme.ink)
+                    }
+                    Text("• \(alert.timeframe)")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryInk)
+                    Spacer()
+                }
+            }
+        }
+        .card(padding: 14)
+    }
+
+    private func homeAlertTint(_ priority: FinancialAlertPriority) -> Color {
+        switch priority {
+        case .critical: return Theme.negative
+        case .high: return Theme.warning
+        case .medium: return Theme.cobalt
+        case .low: return Theme.positive
+        }
+    }
+
+    @MainActor
+    private func recomputeTopAlert() async {
+        await Task.yield()
+        let fullFinance = Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
+        let mainAccount = FinancialProjectionEngine.resolveMainAccount(from: accounts)
+        let scopedFinance = mainAccount.map {
+            FinancialProjectionEngine.scopedFinance(for: $0, transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
+        } ?? fullFinance
+        let visaTxs = mainAccount.map {
+            FinancialProjectionEngine.scopedVisaTransactions(for: $0, transactions: transactions, accounts: accounts)
+        } ?? []
+        let projection = FinancialProjectionEngine.project(
+            finance: scopedFinance,
+            period: .oneMonth,
+            currency: currency,
+            visaTransactions: visaTxs
+        )
+        let generated = FinancialAlertsEngine.generate(
+            finance: fullFinance,
+            projection: projection,
+            wishlistItems: wishlistStore.items,
+            priceDropEvents: wishlistStore.priceDropEvents,
+            currency: currency
+        )
+        topNewAlert = generated.first { !alertStateStore.isDismissed($0.id) && !alertStateStore.isRead($0.id) }
+    }
+
+    private func handleHomeAlertAction(_ action: FinancialAlertAction) {
+        switch action {
+        case .openTimeMachine:
+            path.append(HomeRoute.timeMachine)
+        case .openBuyNow(let amount, let name):
+            path.append(HomeRoute.buyNow(amount: amount, name: name))
+        case .openWishlist:
+            path.append(HomeRoute.wishlist)
+        case .openBills:
+            path.append(HomeRoute.bills)
+        case .openBudgets:
+            appState.tab = .budgets
+        case .openTransactions:
+            appState.tab = .transactions
+        case .openAccounts:
+            appState.tab = .accounts
+        }
+    }
+
+    @ViewBuilder
     private var duplicatesBanner: some View {
         let counts = transactions.reduce(into: (pending: 0, duplicate: 0)) { acc, tx in
             if tx.isPending { acc.pending += 1 }
@@ -510,6 +684,11 @@ enum HomeRoute: Hashable {
     case netWorth
     case netWorthAccount(UUID)
     case bills
+    case alerts
+    case timeMachine
+    case wishlist
+    case buyNow(amount: Double, name: String)
+    case savingGoal
 }
 
 private struct HomeSpendingCard: View {

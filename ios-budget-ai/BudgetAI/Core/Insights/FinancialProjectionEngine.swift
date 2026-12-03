@@ -149,6 +149,7 @@ struct PrimaryForecastInsight: Hashable {
 struct FinancialProjectionResult {
     let period: ForecastPeriod
     let now: Date
+    let horizonEnd: Date
     let startingBalance: Double
     let projectedEndBalance: Double
     let lowestBalance: Double
@@ -343,8 +344,18 @@ enum FinancialProjectionEngine {
 
     // MARK: 0. Single-Account Scoping & Category/Time Event Grouping
 
+    /// Resolves the single Main Account for FALAK Time Machine using `AppSettings.timeMachineMainAccountID`
+    /// or falling back to the primary bank/liquid account.
+    static func resolveMainAccount(from accounts: [Account]) -> Account? {
+        if let chosenID = AppSettings.timeMachineMainAccountID,
+           let chosen = accounts.first(where: { $0.id == chosenID && !$0.kind.isLiability }) {
+            return chosen
+        }
+        return accounts.first(where: { $0.kind == .bank }) ?? accounts.first(where: { $0.kind.isLiquid })
+    }
+
     /// Builds a `Finance` snapshot scoped strictly to a single chosen account and its transactions,
-    /// plus any loans/bills/goals tied to that account.
+    /// plus any loans, Visa cards, bills, and savings goals tied to that account.
     static func scopedFinance(
         for account: Account,
         transactions: [MoneyTransaction],
@@ -355,13 +366,24 @@ enum FinancialProjectionEngine {
         now: Date = .now,
         sharedExpenseOverlay: SharedExpenseOverlay? = nil
     ) -> Finance {
-        let primaryLiquidID = accounts.first(where: { $0.kind == .bank })?.id
+        let primaryLiquidID = resolveMainAccount(from: accounts)?.id
+            ?? accounts.first(where: { $0.kind == .bank })?.id
             ?? accounts.first(where: { $0.kind.isLiquid })?.id
         let isPrimary = (account.id == primaryLiquidID)
 
         let scopedTxs = transactions.filter { $0.accountID == account.id || $0.toAccountID == account.id }
-        let linkedLoans = accounts.filter { $0.kind == .loan && $0.loanAutoDeductAccountID == account.id }
-        let scopedAccounts: [Account] = [account] + linkedLoans.filter { $0.id != account.id }
+        let linkedLoans = accounts.filter {
+            $0.kind == .loan && ($0.loanAutoDeductAccountID == account.id || ($0.loanAutoDeductAccountID == nil && isPrimary))
+        }
+        let linkedCards = accounts.filter {
+            $0.kind == .creditCard && ($0.loanAutoDeductAccountID == account.id || ($0.loanAutoDeductAccountID == nil && isPrimary))
+        }
+        var seenIDs: Set<UUID> = [account.id]
+        var scopedAccounts: [Account] = [account]
+        for extra in (linkedLoans + linkedCards) where seenIDs.insert(extra.id).inserted {
+            scopedAccounts.append(extra)
+        }
+
         let txByID = Dictionary(uniqueKeysWithValues: transactions.map { ($0.id, $0) })
         let scopedBills = bills.filter { bill in
             if let lastTxID = bill.lastPaidTxID, let paidAcc = txByID[lastTxID]?.accountID {
@@ -390,13 +412,36 @@ enum FinancialProjectionEngine {
         )
     }
 
-    /// Groups upcoming financial events by similar category and time bucket:
+    /// Extracts approved spending transactions placed on Visa / credit cards linked to `account`.
+    static func scopedVisaTransactions(
+        for account: Account,
+        transactions: [MoneyTransaction],
+        accounts: [Account]
+    ) -> [MoneyTransaction] {
+        let primaryLiquidID = resolveMainAccount(from: accounts)?.id
+            ?? accounts.first(where: { $0.kind == .bank })?.id
+            ?? accounts.first(where: { $0.kind.isLiquid })?.id
+        let isPrimary = (account.id == primaryLiquidID)
+        let cardIDs = Set(accounts.filter {
+            $0.kind == .creditCard && ($0.loanAutoDeductAccountID == account.id || ($0.loanAutoDeductAccountID == nil && isPrimary))
+        }.map(\.id))
+        guard !cardIDs.isEmpty else { return [] }
+        return transactions.filter { tx in
+            !tx.isPending && tx.isSpending && tx.accountID.map(cardIDs.contains) == true
+        }
+    }
+
+    /// Groups upcoming financial events by category and time bucket:
     /// - For `.oneMonth`: daily buckets (`startOfDay`).
     /// - For `> 1 month` (`.threeMonths`, `.sixMonths`, `.oneYear`): weekly buckets (`weekOfYear` start).
+    /// - When `mergeCategoriesUnderBills == true` (Upcoming Financial Events list), merges all bill & subscription
+    ///   categories into a single `"Bills & Subscriptions"` group per time bucket.
+    /// - When `mergeCategoriesUnderBills == false` (Graph markers), keeps each category separate so distinct icons show.
     static func groupEvents(
         _ events: [FinancialProjectionEvent],
         period: ForecastPeriod,
-        calendar cal: Calendar = .current
+        calendar cal: Calendar = .current,
+        mergeCategoriesUnderBills: Bool = false
     ) -> [FinancialEventGroup] {
         let isWeekly = (period != .oneMonth)
 
@@ -418,12 +463,18 @@ enum FinancialProjectionEngine {
             case .seasonalRamadan, .seasonalEid:
                 return GroupMeta(key: "seasonal", title: "Seasonal & Holidays", symbol: "moon.stars.fill", kind: .seasonalRamadan)
             case .upcomingBill, .recurringExpense, .scheduledExpense:
+                if mergeCategoriesUnderBills {
+                    return GroupMeta(key: "bills_subscriptions", title: "Bills & Subscriptions", symbol: "doc.text.fill", kind: .upcomingBill)
+                }
                 if let catName = ev.accountOrCategory?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !catName.isEmpty,
                    let spendCat = SpendCategory.allCases.first(where: { $0.title.caseInsensitiveCompare(catName) == .orderedSame || $0.rawValue.caseInsensitiveCompare(catName) == .orderedSame }) {
                     return GroupMeta(key: "cat-\(spendCat.rawValue.lowercased())", title: spendCat.title, symbol: spendCat.symbol, kind: ev.kind)
                 }
-                return GroupMeta(key: "bills", title: "Bills & Recurring", symbol: "doc.text.fill", kind: ev.kind)
+                if ev.kind == .scheduledExpense && ev.title.lowercased().contains("card") || ev.title.lowercased().contains("visa") {
+                    return GroupMeta(key: "cat-visa", title: SpendCategory.visaTransfer.title, symbol: SpendCategory.visaTransfer.symbol, kind: .scheduledExpense)
+                }
+                return GroupMeta(key: "bills", title: "Bills & Subscriptions", symbol: "doc.text.fill", kind: ev.kind)
             }
         }
 
@@ -471,18 +522,32 @@ enum FinancialProjectionEngine {
     static func project(
         finance f: Finance,
         period: ForecastPeriod,
-        currency: String = AppSettings.currency
+        currency: String = AppSettings.currency,
+        visaTransactions: [MoneyTransaction] = []
     ) -> FinancialProjectionResult {
         let cal = Calendar.current
         let now = f.now
         let today = cal.startOfDay(for: now)
-        let horizonEnd = cal.date(byAdding: .day, value: period.days, to: today) ?? today.addingTimeInterval(Double(period.days) * 86_400)
+
+        // 1 Month projects from now until the upcoming user-configured cycle day (Cycle.startDay).
+        let horizonEnd: Date = {
+            if period == .oneMonth {
+                let cycleEnd = cal.startOfDay(for: Cycle.interval(containing: now, startDay: f.cycleStartDay).end)
+                if cycleEnd > today {
+                    return cycleEnd
+                }
+            }
+            return cal.date(byAdding: .day, value: period.days, to: today)
+                ?? today.addingTimeInterval(Double(period.days) * 86_400)
+        }()
+        let horizonDays = max(1, cal.dateComponents([.day], from: today, to: horizonEnd).day ?? period.days)
+        let horizonMonths = max(1.0 / daysPerMonth, Double(horizonDays) / daysPerMonth)
 
         let startingBalance = f.liquidBalance > 0 || f.accounts.contains(where: { $0.kind.isLiquid })
             ? f.liquidBalance
             : f.totalAssets
 
-        // Lookback window (up to 90 days) for historical income & discretionary spending averages
+        // Lookback window (up to 90 days) for historical salary & same-account discretionary spending averages
         let lookbackStart = cal.date(byAdding: .day, value: -90, to: today) ?? today
         let recentApproved = f.approvedTransactions.filter { $0.date >= lookbackStart && $0.date <= now }
         let historySpanDays: Double = {
@@ -495,27 +560,46 @@ enum FinancialProjectionEngine {
         let observedIncome = f.ordinaryIncomeTransactions
             .filter { $0.date >= lookbackStart && $0.date <= now }
             .reduce(0.0) { $0 + f.sharedExpenseOverlay.effectiveIncomeAmount(for: $1) }
-        let expectedMonthlyIncome = historySpanDays > 0 ? (observedIncome / monthsObserved) : 0
+        let grossMonthlySalary = historySpanDays > 0 ? (observedIncome / monthsObserved) : 0
 
-        // Separate bill/recurring spending from variable discretionary spending to avoid double-counting
+        let activeLoans = f.accounts.filter { $0.kind == .loan && $0.balance > 0 && $0.loanMonthlyInstallment > 0 }
+        let monthlyLoans = activeLoans.reduce(0.0) { $0 + min($1.balance, $1.loanMonthlyInstallment) }
+        // Income formula: (Salary − Loans) as Net Income
+        let expectedMonthlyIncome = grossMonthlySalary > 0 ? max(0, grossMonthlySalary - monthlyLoans) : 0
+
+        let creditCards = f.accounts.filter { $0.kind == .creditCard }
+        let cardIDs = Set(creditCards.map(\.id))
+
+        // Same-account expense transactions excluding Bills & Subscriptions and credit-card-logged transactions
         let nonBillSpending = f.spendingTransactions
-            .filter { $0.date >= lookbackStart && $0.date <= now && $0.source != .bill && $0.billID == nil }
+            .filter {
+                $0.date >= lookbackStart && $0.date <= now
+                    && $0.source != .bill && $0.billID == nil
+                    && ($0.accountID.map { !cardIDs.contains($0) } ?? true)
+            }
             .reduce(0.0) { $0 + f.sharedExpenseOverlay.effectiveSpendingAmount(for: $1) }
         let expectedMonthlyDiscretionary = historySpanDays > 0 ? (nonBillSpending / monthsObserved) : 0
         let dailyDiscretionary = expectedMonthlyDiscretionary / daysPerMonth
 
+        // Visa spending: current used balance + 90-day average monthly Visa spend for future cycles
+        let currentVisaBalance = creditCards.reduce(0.0) { $0 + $1.cardUsedBalance }
+        let recentVisaTxs = visaTransactions.filter { !$0.isPending && $0.isSpending && $0.date >= lookbackStart && $0.date <= now }
+        let visaSpanDays: Double = {
+            guard let earliest = recentVisaTxs.map(\.date).min() else { return historySpanDays }
+            let span = cal.dateComponents([.day], from: cal.startOfDay(for: earliest), to: today).day ?? 0
+            return Double(max(1, min(90, span + 1)))
+        }()
+        let visaMonthsObserved = max(1.0, visaSpanDays / daysPerMonth)
+        let observedVisaSpend = recentVisaTxs.reduce(0.0) { $0 + f.sharedExpenseOverlay.effectiveSpendingAmount(for: $1) }
+        let avgMonthlyVisaSpend = observedVisaSpend > 0 ? (observedVisaSpend / visaMonthsObserved) : 0
+        let monthlyVisaEstimate = avgMonthlyVisaSpend > 0 ? avgMonthlyVisaSpend : currentVisaBalance
+
         let monthlyBills = f.billsMonthly
-        let monthlyLoans = f.accounts
-            .filter { $0.kind == .loan && $0.balance > 0 && $0.loanMonthlyInstallment > 0 }
-            .reduce(0.0) { $0 + min($1.balance, $1.loanMonthlyInstallment) }
         let monthlyGoals = f.goals
             .filter { !$0.isComplete && $0.monthlyCommitment > 0 }
             .reduce(0.0) { $0 + $1.monthlyCommitment }
 
-        let expectedMonthlyCommitments = monthlyBills + monthlyLoans
-        let expectedMonthlyExpenses = expectedMonthlyDiscretionary + expectedMonthlyCommitments
-
-        // Build deterministic future events (no fabricated amounts!)
+        // Build deterministic future events
         var events: [FinancialProjectionEvent] = []
         var cashflowByDay: [Date: Double] = [:]
 
@@ -560,73 +644,121 @@ enum FinancialProjectionEngine {
             }
         }
 
-        // B. Loan Installments & Credit Card Due Dates
-        for acc in f.accounts where acc.kind == .loan && acc.balance > 0 && acc.loanMonthlyInstallment > 0 {
-            let dueDates = acc.upcomingDueDates(count: Int(ceil(period.months)) + 1, from: now, calendar: cal)
-            var remainingLoan = acc.balance
-            for (idx, d) in dueDates.enumerated() where d <= horizonEnd && remainingLoan > 0.005 {
-                if idx == 0 && acc.isLoanInstallmentPaidForCurrentCycle(now: now) { continue }
-                let installment = min(remainingLoan, acc.loanMonthlyInstallment)
-                remainingLoan -= installment
-                addEvent(FinancialProjectionEvent(
-                    id: "loan-\(acc.id.uuidString)-\(idx)",
-                    title: "\(acc.name) Installment",
-                    date: d,
-                    amount: installment,
-                    signedImpact: -installment,
-                    kind: .loanInstallment,
-                    accountOrCategory: acc.name,
-                    explanation: "Monthly loan installment for \(acc.name).",
-                    isConfirmed: true
-                ), affectsBalance: true)
-            }
-        }
-
-        for card in f.accounts where card.kind == .creditCard && card.balance > 0 && card.paymentDueReminder {
-            let due = card.nextUpcomingDueDate(from: now, calendar: cal)
-            if due <= horizonEnd {
-                addEvent(FinancialProjectionEvent(
-                    id: "card-\(card.id.uuidString)",
-                    title: "\(card.name) Statement Due",
-                    date: due,
-                    amount: card.balance,
-                    signedImpact: -card.balance,
-                    kind: .scheduledExpense,
-                    accountOrCategory: card.name,
-                    explanation: "Current credit card balance due on \(card.name).",
-                    isConfirmed: true
-                ), affectsBalance: true)
-            }
-        }
-
-        // C. Expected Income (inferred from actual historical income transactions)
+        // B. Expected Income (Salary − Loans) & Unpaid Pre-Payday Loan Installments
         let incomeTxs = f.ordinaryIncomeTransactions.filter { $0.date >= lookbackStart && $0.date <= now }
-        if expectedMonthlyIncome > 0 {
+        var scheduledIncomeDates: [Date] = []
+        if expectedMonthlyIncome > 0 || grossMonthlySalary > 0 {
             let typicalPayDay: Int = {
                 let days = incomeTxs.map { cal.component(.day, from: $0.date) }
                 guard !days.isEmpty else { return f.cycleStartDay }
-                // Use the day of the largest income deposit (usually salary)
                 if let largest = incomeTxs.max(by: { $0.amount < $1.amount }) {
                     return min(28, max(1, cal.component(.day, from: largest.date)))
                 }
                 return min(28, max(1, days.reduce(0, +) / days.count))
             }()
-            var cursor = cal.date(from: cal.dateComponents([.year, .month], from: today)) ?? today
-            for mOffset in 0...(Int(ceil(period.months)) + 1) {
+            let cursor = cal.date(from: cal.dateComponents([.year, .month], from: today)) ?? today
+            for mOffset in 0...(Int(ceil(horizonMonths)) + 2) {
                 guard let mDate = cal.date(byAdding: .month, value: mOffset, to: cursor) else { continue }
                 let maxDay = cal.range(of: .day, in: .month, for: mDate)?.upperBound.advanced(by: -1) ?? 28
                 var comps = cal.dateComponents([.year, .month], from: mDate)
                 comps.day = min(typicalPayDay, maxDay)
                 if let payDate = cal.date(from: comps), payDate > today, payDate <= horizonEnd {
+                    scheduledIncomeDates.append(payDate)
+                }
+            }
+        }
+        let firstIncomeDate = scheduledIncomeDates.first
+
+        // Handle Loans: if an unpaid loan installment falls before next payday (or when no salary exists), deduct on due date
+        // without double-counting against the (Salary - Loans) net salary!
+        var cycle0SeparateLoanDeducted: Double = 0
+        for acc in activeLoans {
+            let dueDates = acc.upcomingDueDates(count: Int(ceil(horizonMonths)) + 2, from: now, calendar: cal)
+            var remainingLoan = acc.balance
+            for (idx, d) in dueDates.enumerated() where d <= horizonEnd && remainingLoan > 0.005 {
+                if idx == 0 && acc.isLoanInstallmentPaidForCurrentCycle(now: now) { continue }
+                let installment = min(remainingLoan, acc.loanMonthlyInstallment)
+                remainingLoan -= installment
+                let fallsBeforeFirstSalary = idx == 0 && (firstIncomeDate == nil || d < (firstIncomeDate ?? .distantFuture))
+                if fallsBeforeFirstSalary {
+                    cycle0SeparateLoanDeducted += installment
                     addEvent(FinancialProjectionEvent(
-                        id: "income-\(mOffset)",
-                        title: "Expected Income",
-                        date: payDate,
-                        amount: expectedMonthlyIncome,
-                        signedImpact: expectedMonthlyIncome,
-                        kind: .expectedIncome,
-                        accountOrCategory: "Income",
-                        explanation: "Estimated from your recent \(Int(round(historySpanDays)))-day income average.",
+                        id: "loan-\(acc.id.uuidString)-\(idx)",
+                        title: "\(acc.name) Installment",
+                        date: d,
+                        amount: installment,
+                        signedImpact: -installment,
+                        kind: .loanInstallment,
+                        accountOrCategory: acc.name,
+                        explanation: "Unpaid loan installment for \(acc.name) due before next salary.",
+                        isConfirmed: true
+                    ), affectsBalance: true)
+                } else {
+                    addEvent(FinancialProjectionEvent(
+                        id: "loan-\(acc.id.uuidString)-\(idx)",
+                        title: "\(acc.name) Installment",
+                        date: d,
+                        amount: installment,
+                        signedImpact: 0, // Already deducted inside Net Income = Salary − Loans
+                        kind: .loanInstallment,
+                        accountOrCategory: acc.name,
+                        explanation: "Monthly loan installment for \(acc.name) (deducted from salary in Net Income).",
+                        isConfirmed: true
+                    ), affectsBalance: false)
+                }
+            }
+        }
+
+        for (idx, payDate) in scheduledIncomeDates.enumerated() {
+            let amount: Double = (idx == 0 && cycle0SeparateLoanDeducted > 0)
+                ? max(0, grossMonthlySalary - max(0, monthlyLoans - cycle0SeparateLoanDeducted))
+                : expectedMonthlyIncome
+            guard amount > 0 else { continue }
+            let detail = monthlyLoans > 0 && !(idx == 0 && cycle0SeparateLoanDeducted > 0)
+                ? "Net monthly income: Salary (\(Money.format(grossMonthlySalary, currency))) − Loans (\(Money.format(monthlyLoans, currency)))."
+                : "Estimated from your recent \(Int(round(historySpanDays)))-day income average."
+            addEvent(FinancialProjectionEvent(
+                id: "income-\(idx)",
+                title: monthlyLoans > 0 ? "Net Salary (After Loans)" : "Expected Income",
+                date: payDate,
+                amount: amount,
+                signedImpact: amount,
+                kind: .expectedIncome,
+                accountOrCategory: "Income",
+                explanation: detail,
+                isConfirmed: false
+            ), affectsBalance: true)
+        }
+
+        // C. Visa Card Obligations (Current used balance for this cycle + avg Visa spend for future cycles)
+        for card in creditCards {
+            let nextDue = card.nextUpcomingDueDate(from: now, calendar: cal)
+            if card.cardUsedBalance > 0 {
+                let payDate = (nextDue <= horizonEnd) ? nextDue : horizonEnd
+                addEvent(FinancialProjectionEvent(
+                    id: "card-current-\(card.id.uuidString)",
+                    title: "\(card.name) Card Balance",
+                    date: payDate,
+                    amount: card.cardUsedBalance,
+                    signedImpact: -card.cardUsedBalance,
+                    kind: .scheduledExpense,
+                    accountOrCategory: SpendCategory.visaTransfer.title,
+                    explanation: "Current used balance on \(card.name) to be settled from your main account.",
+                    isConfirmed: true
+                ), affectsBalance: true)
+            }
+            if avgMonthlyVisaSpend > 0 && horizonMonths > 1.2 {
+                let futureDates = card.upcomingDueDates(count: Int(ceil(horizonMonths)) + 2, from: now, calendar: cal)
+                for (idx, d) in futureDates.enumerated() where idx >= 1 && d <= horizonEnd {
+                    addEvent(FinancialProjectionEvent(
+                        id: "card-avg-\(card.id.uuidString)-\(idx)",
+                        title: "\(card.name) Est. Spend",
+                        date: d,
+                        amount: avgMonthlyVisaSpend,
+                        signedImpact: -avgMonthlyVisaSpend,
+                        kind: .scheduledExpense,
+                        accountOrCategory: SpendCategory.visaTransfer.title,
+                        explanation: "Estimated monthly \(card.name) card spending based on your 90-day Visa transaction average.",
                         isConfirmed: false
                     ), affectsBalance: true)
                 }
@@ -659,23 +791,43 @@ enum FinancialProjectionEngine {
         }
 
         // E. Planned Savings Contributions & Savings Goal Deadlines
+        let currentCycleEnd = Cycle.interval(containing: now, startDay: f.cycleStartDay).end
         for goal in f.goals where !goal.isComplete {
             if goal.monthlyCommitment > 0 {
-                let firstDate = cal.date(byAdding: .day, value: 7, to: today) ?? today
-                var cursor = firstDate
-                var idx = 0
-                while cursor <= horizonEnd && idx < 13 {
+                // Current cycle remaining commitment (avoids double-deduction if already funded this cycle)
+                let remCurrent = goal.remainingCommitment(now: now)
+                if remCurrent > 0.005 {
+                    let date0 = min(horizonEnd, cal.date(byAdding: .day, value: 7, to: today) ?? horizonEnd)
                     addEvent(FinancialProjectionEvent(
-                        id: "save-\(goal.id.uuidString)-\(idx)",
+                        id: "save-\(goal.id.uuidString)-0",
                         title: "Save for \(goal.name)",
-                        date: cursor,
-                        amount: goal.monthlyCommitment,
-                        signedImpact: -goal.monthlyCommitment,
+                        date: date0,
+                        amount: remCurrent,
+                        signedImpact: -remCurrent,
                         kind: .plannedSavings,
                         accountOrCategory: goal.name,
-                        explanation: "Planned monthly savings contribution toward \(goal.name).",
+                        explanation: "Remaining monthly savings commitment for \(goal.name) this cycle.",
                         isConfirmed: true
                     ), affectsBalance: true)
+                }
+                // Future cycles in 3M / 6M / 1Y
+                var cursor = currentCycleEnd
+                var idx = 1
+                while cursor <= horizonEnd && idx < 13 {
+                    let saveDate = cal.date(byAdding: .day, value: 7, to: cursor) ?? cursor
+                    if saveDate <= horizonEnd {
+                        addEvent(FinancialProjectionEvent(
+                            id: "save-\(goal.id.uuidString)-\(idx)",
+                            title: "Save for \(goal.name)",
+                            date: saveDate,
+                            amount: goal.monthlyCommitment,
+                            signedImpact: -goal.monthlyCommitment,
+                            kind: .plannedSavings,
+                            accountOrCategory: goal.name,
+                            explanation: "Planned monthly savings contribution toward \(goal.name).",
+                            isConfirmed: true
+                        ), affectsBalance: true)
+                    }
                     cursor = cal.date(byAdding: .month, value: 1, to: cursor) ?? horizonEnd.addingTimeInterval(86_400)
                     idx += 1
                 }
@@ -700,11 +852,18 @@ enum FinancialProjectionEngine {
         }
 
         // F. Seasonal Events (Ramadan & Eid Al-Fitr / Eid Al-Adha via Umm al-Qura calendar)
-        // Informational markers only — never invent fake spending amounts!
-        let seasonalMarkers = upcomingIslamicSeasonalEvents(from: today, to: horizonEnd)
+        // Predicted +10% extra expense based on usual monthly expenses whenever a season falls in the period.
+        let baseMonthlyExpenses = expectedMonthlyDiscretionary + monthlyBills + monthlyGoals + monthlyVisaEstimate
+        let seasonalPredictedExtra = baseMonthlyExpenses > 0 ? baseMonthlyExpenses * 0.10 : 0
+        let seasonalMarkers = upcomingIslamicSeasonalEvents(from: today, to: horizonEnd, predictedAmount: seasonalPredictedExtra, currency: currency)
+        var seasonalTotalInHorizon = 0.0
         for marker in seasonalMarkers {
-            addEvent(marker, affectsBalance: false)
+            addEvent(marker, affectsBalance: marker.signedImpact < -0.0005)
+            seasonalTotalInHorizon += abs(marker.signedImpact)
         }
+
+        let expectedMonthlyCommitments = monthlyBills + monthlyVisaEstimate
+        let expectedMonthlyExpenses = baseMonthlyExpenses + (seasonalTotalInHorizon / horizonMonths)
 
         events.sort { $0.date < $1.date }
 
@@ -714,7 +873,7 @@ enum FinancialProjectionEngine {
             ProjectionTimelinePoint(date: $0.date, balance: $0.value, isActual: true)
         }
 
-        // Build Projected Timeline (day-by-day simulation, downsampled cleanly for 6M/1Y chart smoothness)
+        // Build Projected Timeline (day-by-day simulation from today until horizonEnd)
         var projectedDaily: [ProjectionTimelinePoint] = [
             ProjectionTimelinePoint(date: today, balance: startingBalance, isActual: false)
         ]
@@ -724,7 +883,7 @@ enum FinancialProjectionEngine {
         var shortfallDate: Date? = nil
         var shortfallAmount: Double = 0
 
-        for dayOffset in 1...period.days {
+        for dayOffset in 1...horizonDays {
             guard let d = cal.date(byAdding: .day, value: dayOffset, to: today) else { continue }
             runningBalance -= dailyDiscretionary
             runningBalance += (cashflowByDay[d] ?? 0)
@@ -740,7 +899,7 @@ enum FinancialProjectionEngine {
         }
 
         let projectedPoints: [ProjectionTimelinePoint] = {
-            let step = period.days <= 90 ? 1 : (period.days <= 180 ? 3 : 7)
+            let step = horizonDays <= 90 ? 1 : (horizonDays <= 180 ? 3 : 7)
             guard step > 1 else { return projectedDaily }
             var sampled: [ProjectionTimelinePoint] = []
             for (idx, pt) in projectedDaily.enumerated() {
@@ -760,22 +919,27 @@ enum FinancialProjectionEngine {
         }
         if incomeTxs.isEmpty {
             missingData.append("No recent income transactions found — projected income is treated as 0.")
+        } else if monthlyLoans > 0 {
+            assumptions.append("Net income of \(Money.format(expectedMonthlyIncome, currency))/mo (Salary \(Money.format(grossMonthlySalary, currency)) − Loans \(Money.format(monthlyLoans, currency))).")
         } else {
             assumptions.append("Expected monthly income of \(Money.format(expectedMonthlyIncome, currency)) based on your recent history.")
         }
         if nonBillSpending <= 0 {
             missingData.append("Limited spending history — variable daily spending could not be estimated accurately.")
         } else {
-            assumptions.append("Variable spending pace of \(Money.format(expectedMonthlyDiscretionary, currency))/mo excluding bills.")
+            assumptions.append("Account spending pace of \(Money.format(expectedMonthlyDiscretionary, currency))/mo excluding bills & cards.")
         }
         if !f.bills.isEmpty {
             assumptions.append("\(f.bills.count) scheduled bill\(f.bills.count == 1 ? "" : "s") totaling \(Money.format(monthlyBills, currency))/mo included.")
         }
-        if monthlyLoans > 0 {
-            assumptions.append("Loan installments of \(Money.format(monthlyLoans, currency))/mo included.")
+        if currentVisaBalance > 0 || avgMonthlyVisaSpend > 0 {
+            assumptions.append("Visa obligations included (Current balance \(Money.format(currentVisaBalance, currency)); est. \(Money.format(monthlyVisaEstimate, currency))/mo).")
         }
         if monthlyGoals > 0 {
             assumptions.append("Planned savings commitments of \(Money.format(monthlyGoals, currency))/mo included.")
+        }
+        if seasonalTotalInHorizon > 0 {
+            assumptions.append("Seasonal/holiday buffer (+10% of usual monthly expenses = \(Money.format(seasonalPredictedExtra, currency))) included.")
         }
 
         let hasSufficientData = !f.accounts.isEmpty && (historySpanDays >= 7 || !f.bills.isEmpty || !f.goals.isEmpty)
@@ -804,6 +968,7 @@ enum FinancialProjectionEngine {
         return FinancialProjectionResult(
             period: period,
             now: now,
+            horizonEnd: horizonEnd,
             startingBalance: startingBalance,
             projectedEndBalance: runningBalance,
             lowestBalance: lowestBalance,
@@ -1205,11 +1370,13 @@ enum FinancialProjectionEngine {
 
     // MARK: Helpers
 
-    private static func upcomingIslamicSeasonalEvents(from start: Date, to end: Date) -> [FinancialProjectionEvent] {
+    private static func upcomingIslamicSeasonalEvents(from start: Date, to end: Date, predictedAmount: Double, currency: String) -> [FinancialProjectionEvent] {
         let hijri = Calendar(identifier: .islamicUmmAlQura)
         let startYear = hijri.component(.year, from: start)
         let endYear = hijri.component(.year, from: end)
         var out: [FinancialProjectionEvent] = []
+        let amt = predictedAmount > 0 ? predictedAmount : 0
+        let impact = amt > 0 ? -amt : 0
 
         for year in startYear...endYear {
             // Ramadan: 1 Ramadan (month 9, day 1)
@@ -1219,11 +1386,13 @@ enum FinancialProjectionEngine {
                     id: "seasonal-ramadan-\(year)",
                     title: "Ramadan",
                     date: ramadan,
-                    amount: 0,
-                    signedImpact: 0,
+                    amount: amt,
+                    signedImpact: impact,
                     kind: .seasonalRamadan,
                     accountOrCategory: "Seasonal Planning",
-                    explanation: "Ramadan begins around this date. Plan ahead for seasonal groceries, dining, and family gifting.",
+                    explanation: amt > 0
+                        ? "Ramadan falls in this period — predicted +10% seasonal expense (\(Money.format(amt, currency))) based on your usual monthly spending."
+                        : "Ramadan begins around this date. Plan ahead for seasonal groceries, dining, and family gifting.",
                     isConfirmed: false
                 ))
             }
@@ -1234,11 +1403,13 @@ enum FinancialProjectionEngine {
                     id: "seasonal-eid-fitr-\(year)",
                     title: "Eid Al-Fitr",
                     date: eidFitr,
-                    amount: 0,
-                    signedImpact: 0,
+                    amount: amt,
+                    signedImpact: impact,
                     kind: .seasonalEid,
                     accountOrCategory: "Seasonal Planning",
-                    explanation: "Eid Al-Fitr falls within your selected period. Consider reserving a buffer for gifts and celebrations.",
+                    explanation: amt > 0
+                        ? "Eid Al-Fitr falls in this period — predicted +10% holiday expense (\(Money.format(amt, currency))) based on your usual monthly spending."
+                        : "Eid Al-Fitr falls within your selected period. Consider reserving a buffer for gifts and celebrations.",
                     isConfirmed: false
                 ))
             }
@@ -1249,11 +1420,13 @@ enum FinancialProjectionEngine {
                     id: "seasonal-eid-adha-\(year)",
                     title: "Eid Al-Adha",
                     date: eidAdha,
-                    amount: 0,
-                    signedImpact: 0,
+                    amount: amt,
+                    signedImpact: impact,
                     kind: .seasonalEid,
                     accountOrCategory: "Seasonal Planning",
-                    explanation: "Eid Al-Adha falls within your selected period. Plan ahead for travel or holiday spending.",
+                    explanation: amt > 0
+                        ? "Eid Al-Adha falls in this period — predicted +10% holiday expense (\(Money.format(amt, currency))) based on your usual monthly spending."
+                        : "Eid Al-Adha falls within your selected period. Plan ahead for travel or holiday spending.",
                     isConfirmed: false
                 ))
             }

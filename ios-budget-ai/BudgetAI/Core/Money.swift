@@ -21,6 +21,7 @@ enum Keys {
     static let netWorthChartExcludedAccounts = "netWorthChartExcludedAccounts"
     static let appearanceMode = "appearanceMode"
     static let sharedExpenseIntelligenceEnabled = "sharedExpenseIntelligenceEnabled"
+    static let timeMachineMainAccountID = "timeMachineMainAccountID"
 }
 
 enum AppSettings {
@@ -32,6 +33,8 @@ enum AppSettings {
     static var sharedExpenseIntelligenceEnabled: Bool { UserDefaults.standard.object(forKey: Keys.sharedExpenseIntelligenceEnabled) as? Bool ?? true }
     /// Empty string means "detect automatically".
     static var smsAccountID: UUID? { UUID(uuidString: UserDefaults.standard.string(forKey: Keys.smsAccountID) ?? "") }
+    /// Explicit single main account chosen for FALAK Time Machine forecasting.
+    static var timeMachineMainAccountID: UUID? { UUID(uuidString: UserDefaults.standard.string(forKey: Keys.timeMachineMainAccountID) ?? "") }
 }
 
 enum Money {

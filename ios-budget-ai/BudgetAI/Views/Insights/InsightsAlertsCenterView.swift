@@ -20,11 +20,24 @@ struct InsightsAlertsCenterView: View {
 
     var body: some View {
         let f = Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
-        let projection = FinancialProjectionEngine.project(finance: f, period: .threeMonths, currency: currency)
+        let mainAccount = FinancialProjectionEngine.resolveMainAccount(from: accounts)
+        let scopedFinance = mainAccount.map {
+            FinancialProjectionEngine.scopedFinance(for: $0, transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
+        } ?? f
+        let visaTxs = mainAccount.map {
+            FinancialProjectionEngine.scopedVisaTransactions(for: $0, transactions: transactions, accounts: accounts)
+        } ?? []
+        let projection = FinancialProjectionEngine.project(
+            finance: scopedFinance,
+            period: .oneMonth,
+            currency: currency,
+            visaTransactions: visaTxs
+        )
         let generated = FinancialAlertsEngine.generate(
             finance: f,
             projection: projection,
             wishlistItems: wishlistStore.items,
+            priceDropEvents: wishlistStore.priceDropEvents,
             currency: currency
         )
         let activeAlerts = generated.filter { !stateStore.isDismissed($0.id) }

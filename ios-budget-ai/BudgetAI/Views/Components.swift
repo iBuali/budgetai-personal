@@ -532,10 +532,8 @@ struct DrawerMenuToolbarButtons: View {
     var body: some View {
         HStack(spacing: 12) {
             Button {
-                withAnimation(.snappy(duration: 0.28)) {
-                    appState.showNotifications = false
-                    appState.showDrawer = true
-                }
+                appState.showNotifications = false
+                appState.showDrawer = true
             } label: {
                 Image(systemName: "line.3.horizontal")
                     .font(.body.weight(.semibold))

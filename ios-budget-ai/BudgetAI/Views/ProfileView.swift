@@ -201,7 +201,7 @@ struct ProfileView: View {
                     Ledger.eraseAll(context: context)
                     UserDefaults.standard.removeObject(forKey: "aiFindingsCache")
                     UserDefaults.standard.removeObject(forKey: "aiFindingsDate")
-                    for key in [Keys.cycleStartDay, Keys.smsAccountID, Keys.smsAutoApprove, Keys.smsSyncBalance] {
+                    for key in [Keys.cycleStartDay, Keys.smsAccountID, Keys.smsAutoApprove, Keys.smsSyncBalance, Keys.timeMachineMainAccountID] {
                         UserDefaults.standard.removeObject(forKey: key)
                     }
                     appState.tab = .home
