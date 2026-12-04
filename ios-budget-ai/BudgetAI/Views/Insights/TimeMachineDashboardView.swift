@@ -18,6 +18,8 @@ struct TimeMachineDashboardView: View {
 
     @State private var period: ForecastPeriod = .oneMonth
     @State private var selectedDate: Date? = nil
+    @State private var pinnedDate: Date? = nil
+    @State private var pinnedGroupID: String? = nil
     @State private var selectedGroup: FinancialEventGroup? = nil
     @State private var aiInsight: PrimaryForecastInsight? = nil
     @State private var loadingAI = false
@@ -98,6 +100,8 @@ struct TimeMachineDashboardView: View {
         .task(id: "\(period.rawValue)-\(mainAccount?.id.uuidString ?? "none")-\(cycleStartDay)-\(transactions.count)-\(bills.count)-\(accounts.count)-\(goals.count)") {
             aiInsight = nil
             selectedDate = nil
+            pinnedDate = nil
+            pinnedGroupID = nil
             guard projection.hasSufficientData, GeminiAccount.isConfigured else { return }
             loadingAI = true
             let enhanced = await InsightsAIService.enhanceForecastInsight(projection: projection, currency: currency)
@@ -222,13 +226,22 @@ struct TimeMachineDashboardView: View {
 
     private func projectionGraphCard(_ p: FinancialProjectionResult, graphGroups: [FinancialEventGroup]) -> some View {
         let markerGroups = Array(graphGroups.prefix(24))
+        let activeDate = selectedDate ?? pinnedDate
         let scrubbedPoint: ProjectionTimelinePoint? = {
-            guard let sel = selectedDate else { return nil }
+            guard let sel = activeDate else { return nil }
             let all = p.actualPoints + p.projectedPoints
             return all.min(by: { abs($0.date.timeIntervalSince(sel)) < abs($1.date.timeIntervalSince(sel)) })
         }()
         let hoveredGroups: [FinancialEventGroup] = {
-            guard let sel = selectedDate else { return [] }
+            if selectedDate == nil,
+               let pid = pinnedGroupID,
+               let pinned = markerGroups.first(where: { $0.id == pid }) {
+                let sameDay = markerGroups.filter {
+                    abs($0.bucketDate.timeIntervalSince(pinned.bucketDate)) <= 0.6 * 86_400
+                }
+                return [pinned] + sameDay.filter { $0.id != pinned.id }
+            }
+            guard let sel = activeDate else { return [] }
             let tolerance: TimeInterval = (p.period == .oneMonth ? 1.5 : 4.0) * 86_400
             let nearby = markerGroups.filter { abs($0.bucketDate.timeIntervalSince(sel)) <= tolerance }
             guard let nearest = nearby.min(by: { abs($0.bucketDate.timeIntervalSince(sel)) < abs($1.bucketDate.timeIntervalSince(sel)) }) else {
@@ -263,7 +276,7 @@ struct TimeMachineDashboardView: View {
                             .font(.caption)
                             .foregroundStyle(Theme.cobalt)
                     } else {
-                        Text("Drag across chart or touch icons to see event names")
+                        Text("Tap an icon to view details, or drag across chart")
                             .font(.caption)
                             .foregroundStyle(Theme.secondaryInk)
                     }
@@ -300,11 +313,37 @@ struct TimeMachineDashboardView: View {
                                 }
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
-                                .background(Theme.track.opacity(0.65), in: Capsule())
+                                .background(
+                                    (pinnedGroupID == grp.id ? Theme.cobalt.opacity(0.16) : Theme.track.opacity(0.65)),
+                                    in: Capsule()
+                                )
                             }
                             .buttonStyle(.plain)
                         }
                     }
+                }
+
+                if selectedDate == nil, pinnedGroupID != nil, let primary = hoveredPrimary {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(primary.events.prefix(3)) { ev in
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text("• \(ev.title)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text(Money.format(ev.signedImpact != 0 ? ev.signedImpact : ev.amount, currency, signed: ev.signedImpact != 0))
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(ev.signedImpact > 0 ? Theme.positive : Theme.negative)
+                            }
+                            Text(ev.explanation)
+                                .font(.caption2)
+                                .foregroundStyle(Theme.secondaryInk)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(10)
+                    .background(Theme.track.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
 
@@ -405,6 +444,56 @@ struct TimeMachineDashboardView: View {
                     }
                 }
                 .chartXSelection(value: $selectedDate)
+                .chartOverlay { proxy in
+                    GeometryReader { geo in
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .simultaneousGesture(
+                                SpatialTapGesture()
+                                    .onEnded { value in
+                                        guard let plotAnchor = proxy.plotFrame else {
+                                            pinnedGroupID = nil
+                                            pinnedDate = nil
+                                            selectedDate = nil
+                                            return
+                                        }
+                                        let plotFrame = geo[plotAnchor]
+                                        let tapX = value.location.x - plotFrame.origin.x
+                                        let tapY = value.location.y - plotFrame.origin.y
+
+                                        var bestMatch: (group: FinancialEventGroup, distance: CGFloat)? = nil
+                                        for grp in markerGroups {
+                                            guard let nearest = p.projectedPoints.min(by: {
+                                                abs($0.date.timeIntervalSince(grp.bucketDate)) < abs($1.date.timeIntervalSince(grp.bucketDate))
+                                            }),
+                                            let pos = proxy.position(for: (x: grp.bucketDate, y: nearest.balance)) else {
+                                                continue
+                                            }
+                                            let dist = hypot(tapX - pos.x, tapY - pos.y)
+                                            if dist <= 30, bestMatch == nil || dist < bestMatch!.distance {
+                                                bestMatch = (grp, dist)
+                                            }
+                                        }
+
+                                        if let hit = bestMatch?.group {
+                                            pinnedGroupID = hit.id
+                                            pinnedDate = hit.bucketDate
+                                            selectedDate = nil
+                                        } else {
+                                            pinnedGroupID = nil
+                                            pinnedDate = nil
+                                            selectedDate = nil
+                                        }
+                                    }
+                            )
+                    }
+                }
+                .onChange(of: selectedDate) { _, newValue in
+                    if newValue != nil {
+                        pinnedGroupID = nil
+                        pinnedDate = nil
+                    }
+                }
                 .chartYAxis {
                     AxisMarks(position: .trailing) { v in
                         AxisGridLine().foregroundStyle(Theme.track)

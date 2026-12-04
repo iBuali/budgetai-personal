@@ -226,96 +226,98 @@ struct MainTabs: View {
         let clampedProgress = min(1, max(0, drawerProgress))
         let drawerVisible = clampedProgress > 0.001
 
-        ZStack(alignment: .leading) {
-            // Main tabbed interface stays stationary underneath while the drawer slides over it
-            MainTabBarHost(tab: $state.tab)
-                .allowsHitTesting(!drawerVisible)
-                .zIndex(0)
-
-            // Dimming scrim over the stationary main screen
-            if drawerVisible {
+        // Keep MainTabBarHost as the stable root view so opening/dragging the drawer in overlays
+        // never triggers TabView safe-area or navigation bar vertical shifts.
+        MainTabBarHost(tab: $state.tab)
+            .allowsHitTesting(!drawerVisible)
+            .background(Theme.canvas.ignoresSafeArea())
+            .overlay {
                 Color.black.opacity(0.32 * clampedProgress)
                     .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture {
+                    .allowsHitTesting(false)
+            }
+            .overlay {
+                if drawerVisible {
+                    Color.clear
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            setDrawerOpen(false)
+                        }
+                }
+            }
+            .overlay(alignment: .leading) {
+                SideMenuDrawer(
+                    onOpenAccounts: {
                         setDrawerOpen(false)
-                    }
-                    .zIndex(10)
+                        appState.tab = .accounts
+                    },
+                    onOpenDestination: { dest in
+                        setDrawerOpen(false)
+                        drawerDestination = dest
+                    },
+                    onOpenSettings: {
+                        setDrawerOpen(false)
+                        appState.showSettings = true
+                    },
+                    shadowProgress: clampedProgress
+                )
+                .offset(x: (clampedProgress - 1) * drawerWidth)
+                .allowsHitTesting(drawerVisible)
+                .accessibilityHidden(!drawerVisible)
             }
-
-            // Keep drawer mounted and smoothly slide above the main screen without mount/unmount flicker
-            SideMenuDrawer(
-                onOpenAccounts: {
-                    setDrawerOpen(false)
-                    appState.tab = .accounts
-                },
-                onOpenDestination: { dest in
-                    setDrawerOpen(false)
-                    drawerDestination = dest
-                },
-                onOpenSettings: {
-                    setDrawerOpen(false)
-                    appState.showSettings = true
-                },
-                shadowProgress: clampedProgress
-            )
-            .offset(x: (clampedProgress - 1) * drawerWidth)
-            .allowsHitTesting(drawerVisible)
-            .accessibilityHidden(!drawerVisible)
-            .zIndex(11)
-
-            // Native UIKit pan recognizer: drags the menu over the screen cleanly and yields to pushed back-swipe
-            InteractiveDrawerGestureInstaller(
-                drawerWidth: drawerWidth,
-                isDrawerOpen: appState.showDrawer,
-                currentProgress: clampedProgress,
-                isBlocked: appState.showNotifications,
-                onDragChanged: { progress in
-                    isDraggingDrawer = true
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    withTransaction(tx) {
-                        drawerProgress = progress
-                    }
-                },
-                onDragEnded: { shouldOpen in
-                    isDraggingDrawer = false
-                    setDrawerOpen(shouldOpen, animated: true)
-                }
-            )
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
-
-            if appState.showNotifications {
-                Color.black.opacity(0.12)
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        withAnimation(.snappy(duration: 0.22)) {
-                            appState.showNotifications = false
+            .overlay {
+                InteractiveDrawerGestureInstaller(
+                    drawerWidth: drawerWidth,
+                    isDrawerOpen: appState.showDrawer,
+                    currentProgress: clampedProgress,
+                    isBlocked: appState.showNotifications,
+                    onDragChanged: { progress in
+                        isDraggingDrawer = true
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            drawerProgress = progress
                         }
+                    },
+                    onDragEnded: { shouldOpen in
+                        isDraggingDrawer = false
+                        setDrawerOpen(shouldOpen, animated: true)
                     }
-                    .transition(.opacity)
-                    .zIndex(12)
-
-                VStack {
-                    NotificationsPopoverCard(
-                        onOpenDestination: { dest in
-                            withAnimation(.snappy(duration: 0.22)) { appState.showNotifications = false }
-                            drawerDestination = dest
-                        },
-                        onClose: {
-                            withAnimation(.snappy(duration: 0.22)) { appState.showNotifications = false }
-                        }
-                    )
-                    .padding(.horizontal, 12)
-                    .padding(.top, 52)
-                    Spacer()
-                }
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(13)
+                )
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
             }
-        }
-        .background(Theme.canvas.ignoresSafeArea())
+            .overlay {
+                if appState.showNotifications {
+                    ZStack {
+                        Color.black.opacity(0.12)
+                            .ignoresSafeArea()
+                            .onTapGesture {
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    appState.showNotifications = false
+                                }
+                            }
+                            .transition(.opacity)
+
+                        VStack {
+                            NotificationsPopoverCard(
+                                onOpenDestination: { dest in
+                                    withAnimation(.snappy(duration: 0.22)) { appState.showNotifications = false }
+                                    drawerDestination = dest
+                                },
+                                onClose: {
+                                    withAnimation(.snappy(duration: 0.22)) { appState.showNotifications = false }
+                                }
+                            )
+                            .padding(.horizontal, 12)
+                            .padding(.top, 52)
+                            Spacer()
+                        }
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+            }
         .onChange(of: appState.showDrawer) { _, open in
             guard !isDraggingDrawer, !isSyncingDrawerState else { return }
             let target: CGFloat = open ? 1 : 0

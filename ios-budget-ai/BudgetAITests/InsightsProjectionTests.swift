@@ -263,16 +263,28 @@ struct InsightsProjectionTests {
         let oneMonth = FinancialProjectionEngine.project(finance: scoped, period: .oneMonth, currency: "BHD", visaTransactions: scopedVisaTxs)
         let expectedDec22 = cal.date(from: DateComponents(year: 2026, month: 12, day: 22))!
         #expect(cal.isDate(oneMonth.horizonEnd, inSameDayAs: expectedDec22))
-        // Est. Income/mo = Salary (1000) - Loans (150) = 850
-        #expect(abs(oneMonth.expectedMonthlyIncome - 850.0) < 0.01)
-        // Includes Visa Card Balance obligation
-        #expect(oneMonth.events.contains(where: { $0.accountOrCategory == SpendCategory.visaTransfer.title }))
+        // Current Visa balance (200) is deducted directly from starting account balance (1000 -> 800)
+        #expect(abs(oneMonth.startingBalance - 800.0) < 0.01)
+        // Gross monthly salary (1000) is kept in income while loan & card obligations sit in Outflow/mo
+        #expect(abs(oneMonth.expectedMonthlyIncome - 1000.0) < 0.01)
+        #expect(oneMonth.expectedMonthlyExpenses >= 470.0)
+        // No lump-sum credit card deduction cliff on the graph
+        #expect(!oneMonth.events.contains(where: { $0.id.hasPrefix("card-") }))
+
+        // Scheduled loan (paymentDueReminder = true) deducts explicitly on its scheduled due date
+        loan.paymentDueReminder = true
+        loan.paymentDueDate = cal.date(from: DateComponents(year: 2026, month: 12, day: 12))!
+        loan.lastLoanInstallmentPaidAt = nil
+        let scheduledProj = FinancialProjectionEngine.project(finance: scoped, period: .oneMonth, currency: "BHD", visaTransactions: scopedVisaTxs)
+        #expect(scheduledProj.events.contains(where: { $0.kind == .loanInstallment && $0.signedImpact < -140.0 }))
 
         // Over 6 Months (Dec 2026 -> Jun 2027), Ramadan + Eid Al-Fitr fall inside window -> 10% seasonal expense applied
         let sixMonths = FinancialProjectionEngine.project(finance: scoped, period: .sixMonths, currency: "BHD", visaTransactions: scopedVisaTxs)
         let seasonalEvents = sixMonths.events.filter { $0.kind == .seasonalRamadan || $0.kind == .seasonalEid }
         #expect(!seasonalEvents.isEmpty)
         #expect(seasonalEvents.allSatisfy { $0.signedImpact < -0.1 })
+        // Unscheduled loan or scheduled loan deducts across multi-month cycles
+        #expect(sixMonths.events.contains(where: { $0.kind == .loanInstallment && $0.signedImpact < -140.0 }))
     }
 
     @Test func wishlistDailyPriceDropUpdatesPriceHistoryAndGeneratesAlert() async {
