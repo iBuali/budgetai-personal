@@ -828,18 +828,31 @@ enum SMSImporter {
         )
         let extracted = BankNotificationExtractor.extract(from: activeCaptureInput, parsed: p)
         let resolvedReference = extracted.referenceNumber ?? p.referenceNumber
-        let resolvedOwnSuffix = extracted.ownAccountSuffix ?? p.accountSuffix ?? matchingDigits
-        let resolvedCptySuffix = extracted.counterpartyAccountSuffix ?? p.recipientSuffix
+        let resolvedOwnSuffix = (source == .bankNotification ? (extracted.ownAccountSuffix ?? p.accountSuffix) : p.accountSuffix) ?? matchingDigits
+        let resolvedCptySuffix: String? = {
+            if source == .bankNotification {
+                if let cpty = extracted.counterpartyAccountSuffix, cpty != resolvedOwnSuffix {
+                    return cpty
+                }
+                if let pRecip = p.recipientSuffix, pRecip != resolvedOwnSuffix {
+                    return pRecip
+                }
+                return nil
+            }
+            return p.recipientSuffix
+        }()
         let resolvedDate = p.date ?? activeCaptureInput.receivedDate ?? .now
 
         let resolvedMerchant: String = {
-            let preferred = extracted.merchantName ?? extracted.recipientName ?? extracted.senderName
-            if TransactionEnrichmentEngine.isGenericMerchant(p.merchant), let preferred, !TransactionEnrichmentEngine.isGenericMerchant(preferred) {
-                return preferred
-            }
-            if source == .bankNotification, let preferred, !TransactionEnrichmentEngine.isGenericMerchant(preferred),
-               p.merchant.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(resolvedSMSBank ?? "") == .orderedSame {
-                return preferred
+            if source == .bankNotification {
+                let preferred = extracted.merchantName ?? extracted.recipientName ?? extracted.senderName
+                if TransactionEnrichmentEngine.isGenericMerchant(p.merchant), let preferred, !TransactionEnrichmentEngine.isGenericMerchant(preferred) {
+                    return preferred
+                }
+                if let preferred, !TransactionEnrichmentEngine.isGenericMerchant(preferred),
+                   p.merchant.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(resolvedSMSBank ?? "") == .orderedSame {
+                    return preferred
+                }
             }
             return p.merchant
         }()
@@ -853,6 +866,7 @@ enum SMSImporter {
             sortBy: [SortDescriptor(\.date, order: .reverse)]
         ))) ?? []
         if let matchedExisting = TransactionEnrichmentEngine.findMatchingTransaction(
+            incomingSource: source,
             parsed: p,
             extracted: extracted,
             bank: resolvedSMSBank,

@@ -313,7 +313,15 @@ enum BankNotificationExtractor {
         let explicitDest = firstToken(
             in: text,
             patterns: [
-                #"(?i)\b(?:to\s+(?:beneficiary\s+|recipient\s+)?(?:account|acct|a/c|iban)|beneficiary\s+(?:account|iban)|recipient\s+(?:account|iban)|credited\s+to\s+(?:account|iban)|iban\s+ending(?:\s+in|\s+with)?)\s*[:#\-]?\s*([A-Z0-9\*\-]{4,26})"#
+                #"(?i)\b(?:to\s+(?:beneficiary\s+|recipient\s+)?(?:account|acct|a/c|iban)|beneficiary\s+(?:account|iban)|recipient\s+(?:account|iban)|credited\s+to\s+(?:your\s+)?(?:account|acct|a/c|card|iban)|iban\s+ending(?:\s+in|\s+with)?)\s*[:#\-]?\s*([A-Z0-9\*\-]{4,26})"#
+            ]
+        )
+
+        // Generic IBAN token anywhere in text (e.g., "(IBAN BH**XXXX0846)")
+        let genericIBAN = firstToken(
+            in: text,
+            patterns: [
+                #"(?i)\biban\s*[:#\-]?\s*([A-Z]{2}[A-Z0-9\*\-]{4,26})"#
             ]
         )
 
@@ -322,22 +330,33 @@ enum BankNotificationExtractor {
 
         if isIncomeDirection {
             // Incoming: own account is the credited destination; counterparty is the sender
-            let ownToken = nonEmpty(explicitDest) ?? nonEmpty(explicitSource).flatMap { _ in nil } ?? rawOwnSuffix
-            let senderToken = nonEmpty(explicitSource) ?? rawCounterpartySuffix
+            let ownToken = nonEmpty(explicitDest) ?? rawOwnSuffix
+            let computedOwnSuffix = suffixDigits(of: ownToken) ?? rawOwnSuffix
+            let senderToken = nonEmpty(explicitSource)
+                ?? nonEmpty(genericIBAN).flatMap { suffixDigits(of: $0) != computedOwnSuffix ? $0 : nil }
+                ?? ((rawCounterpartySuffix != nil && rawCounterpartySuffix != computedOwnSuffix) ? rawCounterpartySuffix : nil)
 
             result.recipientAccountOrIBAN = ownToken
             result.senderAccountOrIBAN = senderToken
-            result.ownSuffix = suffixDigits(of: ownToken) ?? rawOwnSuffix
-            result.counterpartySuffix = suffixDigits(of: senderToken) ?? rawCounterpartySuffix
+            result.ownSuffix = computedOwnSuffix
+            let computedCpty = suffixDigits(of: senderToken)
+                ?? ((rawCounterpartySuffix != nil && rawCounterpartySuffix != computedOwnSuffix) ? rawCounterpartySuffix : nil)
+            result.counterpartySuffix = (computedCpty == computedOwnSuffix) ? nil : computedCpty
         } else {
             // Outgoing / purchase / Fawri+: own account is the debited source; counterparty is the recipient
             let ownToken = nonEmpty(explicitSource) ?? rawOwnSuffix
-            let recipToken = nonEmpty(explicitDest) ?? rawCounterpartySuffix
+            let computedOwnSuffix = suffixDigits(of: ownToken) ?? rawOwnSuffix
+            let candidateDest = nonEmpty(explicitDest)
+                ?? nonEmpty(genericIBAN).flatMap { suffixDigits(of: $0) != computedOwnSuffix ? $0 : nil }
+            let recipToken = candidateDest
+                ?? ((rawCounterpartySuffix != nil && rawCounterpartySuffix != computedOwnSuffix) ? rawCounterpartySuffix : nil)
 
             result.senderAccountOrIBAN = ownToken
             result.recipientAccountOrIBAN = recipToken
-            result.ownSuffix = suffixDigits(of: ownToken) ?? rawOwnSuffix
-            result.counterpartySuffix = suffixDigits(of: recipToken) ?? rawCounterpartySuffix
+            result.ownSuffix = computedOwnSuffix
+            let computedCpty = suffixDigits(of: recipToken)
+                ?? ((rawCounterpartySuffix != nil && rawCounterpartySuffix != computedOwnSuffix) ? rawCounterpartySuffix : nil)
+            result.counterpartySuffix = (computedCpty == computedOwnSuffix) ? nil : computedCpty
         }
 
         // Guard: never assign the same counterparty IBAN token to the user's own account if distinct
@@ -386,7 +405,7 @@ enum TransactionEnrichmentEngine {
             "purchase", "card purchase", "pos purchase", "expense", "debit", "credit",
             "income", "refund", "payment", "transaction", "fawri", "fawri+",
             "fawri transfer", "bank transfer", "transfer", "transfer out", "transfer in",
-            "incoming transfer", "outgoing transfer", "benefit", "benefitpay",
+            "incoming transfer", "outgoing transfer", "benefit", "benefitpay", "iban",
             "unknown", "atm", "atm withdrawal", "cash withdrawal", "other"
         ]
         return generics.contains(lower)
@@ -394,6 +413,7 @@ enum TransactionEnrichmentEngine {
 
     /// Finds an existing transaction corresponding to the same real-world bank event across SMS and Bank Notification sources.
     static func findMatchingTransaction(
+        incomingSource: TxSource = .bankNotification,
         parsed: ParsedSMS,
         extracted: ExtractedTransactionDetails,
         bank: String?,
@@ -410,6 +430,7 @@ enum TransactionEnrichmentEngine {
         // Pass 1: Strongest match — exact reference number + compatible amount & direction
         if !incomingRef.isEmpty {
             for tx in existing {
+                if incomingSource == .sms && tx.source == .sms { continue }
                 guard let txRef = tx.smsReference?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                       !txRef.isEmpty,
                       txRef == incomingRef else { continue }
@@ -426,6 +447,7 @@ enum TransactionEnrichmentEngine {
         let incomingHasExplicitTime = parsed.timeString != nil || hasNonMidnightTime(date, calendar: cal)
 
         for tx in existing {
+            if incomingSource == .sms && tx.source == .sms { continue }
             guard abs(tx.amount - parsed.amount) < 0.001 else { continue }
             guard isDirectionCompatible(existing: tx, incomingIsIncome: incomingIsIncome, incomingType: parsed.transactionType) else {
                 continue
