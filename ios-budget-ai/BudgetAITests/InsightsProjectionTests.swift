@@ -390,7 +390,7 @@ struct InsightsProjectionTests {
         let bank = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 1500.0)
         let goal = SavingsGoal(name: "House 2027", symbol: "house.fill", target: 5700.0, saved: 0, targetDate: now.addingTimeInterval(365 * 86_400), monthlyCommitment: 475.0)
 
-        let tx = MoneyTransaction(amount: 503.0, isIncome: false, merchant: "House Savings", category: .savings, date: now, source: .sms, accountID: bank.id)
+        let tx = MoneyTransaction(amount: 503.0, isIncome: false, merchant: "House Savings", category: .internalTransfer, date: now, source: .sms, accountID: bank.id)
         tx.goalID = goal.id
 
         let f = Finance(transactions: [tx], accounts: [bank], budgets: [], goals: [goal], bills: [], now: now, sharedExpenseOverlay: .empty)
@@ -399,7 +399,7 @@ struct InsightsProjectionTests {
     }
 
     @Test func locationRuleMatchesRoadAddressCoordinatesAndGpsDrift() {
-        let store = TransactionRuleStore(defaults: UserDefaults(suiteName: "falak.test.rules.\(UUID().uuidString)")!)
+        let store = TransactionRuleStore.shared
         let tx = MoneyTransaction(amount: 5.0, isIncome: false, merchant: "IBAN ending 0000", category: .other, date: .now, source: .sms)
         tx.locationName = "IBAN ending 0000"
         tx.locationAddress = "Rayya Highway, Road 1705, Manama, Bahrain"
