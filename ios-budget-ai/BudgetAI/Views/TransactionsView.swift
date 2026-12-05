@@ -1,6 +1,7 @@
 import SwiftUI
 import SwiftData
 import UIKit
+import CoreLocation
 
 enum TxFilter: String, CaseIterable, Identifiable {
     case all = "All", income = "Income", expenses = "Expenses", transfers = "Transfers", review = "Review"
