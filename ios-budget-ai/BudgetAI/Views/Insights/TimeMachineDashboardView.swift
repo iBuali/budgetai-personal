@@ -15,6 +15,7 @@ struct TimeMachineDashboardView: View {
     @AppStorage(Keys.currency) private var currency = "BHD"
     @AppStorage(Keys.cycleStartDay) private var cycleStartDay = 1
     @AppStorage(Keys.timeMachineMainAccountID) private var mainAccountIDRaw = ""
+    @AppStorage(Keys.timeMachineAccountIDs) private var timeMachineAccountIDsRaw = ""
 
     @State private var period: ForecastPeriod = .oneMonth
     @State private var selectedDate: Date? = nil
@@ -24,15 +25,17 @@ struct TimeMachineDashboardView: View {
     @State private var aiInsight: PrimaryForecastInsight? = nil
     @State private var loadingAI = false
 
-    private var mainAccount: Account? {
+    private var selectedAssets: [Account] {
         let _ = mainAccountIDRaw
-        return FinancialProjectionEngine.resolveMainAccount(from: accounts)
+        let _ = timeMachineAccountIDsRaw
+        return FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts)
     }
 
     private var finance: Finance {
-        if let account = mainAccount {
+        let chosen = selectedAssets
+        if !chosen.isEmpty {
             return FinancialProjectionEngine.scopedFinance(
-                for: account,
+                for: chosen,
                 transactions: transactions,
                 accounts: accounts,
                 budgets: budgets,
@@ -44,9 +47,10 @@ struct TimeMachineDashboardView: View {
     }
 
     private var visaTransactions: [MoneyTransaction] {
-        guard let account = mainAccount else { return [] }
+        let chosen = selectedAssets
+        guard !chosen.isEmpty else { return [] }
         return FinancialProjectionEngine.scopedVisaTransactions(
-            for: account,
+            for: chosen,
             transactions: transactions,
             accounts: accounts
         )
@@ -75,7 +79,7 @@ struct TimeMachineDashboardView: View {
 
         ScrollView {
             VStack(spacing: 16) {
-                mainAccountBanner(mainAccount)
+                mainAccountBanner(selectedAssets)
                 periodPicker
                 heroSummaryCard(projection)
                 projectionGraphCard(projection, graphGroups: graphGroups)
@@ -97,7 +101,7 @@ struct TimeMachineDashboardView: View {
         .sheet(item: $selectedGroup) { group in
             ProjectionEventGroupSheet(group: group, currency: currency)
         }
-        .task(id: "\(period.rawValue)-\(mainAccount?.id.uuidString ?? "none")-\(cycleStartDay)-\(transactions.count)-\(bills.count)-\(accounts.count)-\(goals.count)") {
+        .task(id: "\(period.rawValue)-\(selectedAssets.map(\.id.uuidString).joined(separator: ","))-\(cycleStartDay)-\(transactions.count)-\(bills.count)-\(accounts.count)-\(goals.count)") {
             aiInsight = nil
             selectedDate = nil
             pinnedDate = nil
@@ -113,25 +117,38 @@ struct TimeMachineDashboardView: View {
         .sensoryFeedback(.selection, trigger: period)
     }
 
-    // MARK: Single Main Account Header (Configured in Accounts Page)
+    // MARK: Selected Time Machine Assets Header (Configured in Accounts Page)
 
     @ViewBuilder
-    private func mainAccountBanner(_ account: Account?) -> some View {
-        if let acc = account {
+    private func mainAccountBanner(_ chosen: [Account]) -> some View {
+        if !chosen.isEmpty {
+            let primary = chosen[0]
+            let title = chosen.count == 1
+                ? primary.name
+                : chosen.map(\.name).joined(separator: " + ")
+            let subtitle = chosen.count == 1
+                ? "Time Machine asset · Change in Accounts"
+                : "\(chosen.count) Time Machine assets · Change in Accounts"
+            let totalBalance = chosen.reduce(0.0) { $0 + $1.balance }
+
             HStack(spacing: 10) {
-                IconBadge(symbol: acc.kind.symbol, color: Theme.cobalt, size: 32)
+                IconBadge(
+                    symbol: chosen.count == 1 ? primary.kind.symbol : "square.stack.3d.up.fill",
+                    color: Theme.cobalt,
+                    size: 32
+                )
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(acc.name)
+                    Text(title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Theme.ink)
                         .lineLimit(1)
-                    Text("Main Time Machine account · Change in Accounts")
+                    Text(subtitle)
                         .font(.caption2)
                         .foregroundStyle(Theme.secondaryInk)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                Text(Money.format(acc.balance, currency))
+                Text(Money.format(totalBalance, currency))
                     .font(.subheadline.weight(.bold).monospacedDigit())
                     .foregroundStyle(Theme.ink)
             }

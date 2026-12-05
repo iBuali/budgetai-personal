@@ -995,6 +995,12 @@ struct TransactionRuleBuilderSheet: View {
                     let digits = raw.replacingOccurrences(of: "*", with: "")
                     chosenConditions[idx].value = digits
                     chosenConditions[idx].displayValue = digits.isEmpty ? "" : "**\(digits)"
+                } else if field == .location, let coords = TransactionRuleStore.parseCoordinatePair(raw) {
+                    chosenConditions[idx].value = raw
+                    chosenConditions[idx].latitude = coords.0
+                    chosenConditions[idx].longitude = coords.1
+                    chosenConditions[idx].radiusMeters = locationRadius
+                    chosenConditions[idx].displayValue = "\(raw) (within \(Int(locationRadius))m)"
                 } else {
                     chosenConditions[idx].value = raw
                     chosenConditions[idx].displayValue = raw

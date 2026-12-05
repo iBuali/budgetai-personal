@@ -159,6 +159,7 @@ struct HomeView: View {
     @AppStorage(Keys.homeAccountOrder) private var homeAccountOrder = ""
     @AppStorage(Keys.homeHiddenAccounts) private var homeHiddenAccounts = ""
     @AppStorage(Keys.timeMachineMainAccountID) private var timeMachineMainAccountIDRaw = ""
+    @AppStorage(Keys.timeMachineAccountIDs) private var timeMachineAccountIDsRaw = ""
     @State private var path = NavigationPath()
     @State private var showCustomizeItems = false
     @State private var billToPay: Bill?
@@ -186,6 +187,7 @@ struct HomeView: View {
         hasher.combine(currency)
         hasher.combine(cycleStartDay)
         hasher.combine(timeMachineMainAccountIDRaw)
+        hasher.combine(timeMachineAccountIDsRaw)
         hasher.combine(appState.dataVersion)
         return hasher.finalize()
     }
@@ -547,13 +549,13 @@ struct HomeView: View {
     private func recomputeTopAlert() async {
         await Task.yield()
         let fullFinance = Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
-        let mainAccount = FinancialProjectionEngine.resolveMainAccount(from: accounts)
-        let scopedFinance = mainAccount.map {
-            FinancialProjectionEngine.scopedFinance(for: $0, transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
-        } ?? fullFinance
-        let visaTxs = mainAccount.map {
-            FinancialProjectionEngine.scopedVisaTransactions(for: $0, transactions: transactions, accounts: accounts)
-        } ?? []
+        let selectedAssets = FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts)
+        let scopedFinance = !selectedAssets.isEmpty
+            ? FinancialProjectionEngine.scopedFinance(for: selectedAssets, transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
+            : fullFinance
+        let visaTxs = !selectedAssets.isEmpty
+            ? FinancialProjectionEngine.scopedVisaTransactions(for: selectedAssets, transactions: transactions, accounts: accounts)
+            : []
         let projection = FinancialProjectionEngine.project(
             finance: scopedFinance,
             period: .oneMonth,

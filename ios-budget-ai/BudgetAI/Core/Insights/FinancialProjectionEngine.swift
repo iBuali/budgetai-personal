@@ -342,16 +342,28 @@ struct SavingGoalSimulationResult: Hashable {
 enum FinancialProjectionEngine {
     static let daysPerMonth: Double = 30.4375
 
-    // MARK: 0. Single-Account Scoping & Category/Time Event Grouping
+    // MARK: 0. Asset Scoping & Category/Time Event Grouping
 
-    /// Resolves the single Main Account for FALAK Time Machine using `AppSettings.timeMachineMainAccountID`
-    /// or falling back to the primary bank/liquid account.
-    static func resolveMainAccount(from accounts: [Account]) -> Account? {
-        if let chosenID = AppSettings.timeMachineMainAccountID,
-           let chosen = accounts.first(where: { $0.id == chosenID && !$0.kind.isLiability }) {
-            return chosen
+    /// Resolves all non-liability asset accounts selected for FALAK Time Machine
+    /// using `AppSettings.timeMachineAccountIDs`, falling back to the primary bank/liquid account.
+    static func resolveTimeMachineAccounts(from accounts: [Account]) -> [Account] {
+        let chosenIDs = AppSettings.timeMachineAccountIDs
+        if !chosenIDs.isEmpty {
+            let byID = Dictionary(uniqueKeysWithValues: accounts.filter { !$0.kind.isLiability }.map { ($0.id, $0) })
+            let matched = chosenIDs.compactMap { byID[$0] }
+            if !matched.isEmpty {
+                return matched
+            }
         }
-        return accounts.first(where: { $0.kind == .bank }) ?? accounts.first(where: { $0.kind.isLiquid })
+        if let fallback = accounts.first(where: { $0.kind == .bank }) ?? accounts.first(where: { $0.kind.isLiquid }) ?? accounts.first(where: { !$0.kind.isLiability }) {
+            return [fallback]
+        }
+        return []
+    }
+
+    /// Resolves the primary account for FALAK Time Machine (`resolveTimeMachineAccounts(from:).first`).
+    static func resolveMainAccount(from accounts: [Account]) -> Account? {
+        resolveTimeMachineAccounts(from: accounts).first
     }
 
     /// Builds a `Finance` snapshot scoped strictly to a single chosen account and its transactions,
@@ -366,20 +378,47 @@ enum FinancialProjectionEngine {
         now: Date = .now,
         sharedExpenseOverlay: SharedExpenseOverlay? = nil
     ) -> Finance {
-        let primaryLiquidID = resolveMainAccount(from: accounts)?.id
-            ?? accounts.first(where: { $0.kind == .bank })?.id
-            ?? accounts.first(where: { $0.kind.isLiquid })?.id
-        let isPrimary = (account.id == primaryLiquidID)
+        scopedFinance(
+            for: [account],
+            transactions: transactions,
+            accounts: accounts,
+            budgets: budgets,
+            goals: goals,
+            bills: bills,
+            now: now,
+            sharedExpenseOverlay: sharedExpenseOverlay
+        )
+    }
 
-        let scopedTxs = transactions.filter { $0.accountID == account.id || $0.toAccountID == account.id }
+    /// Builds a `Finance` snapshot scoped to multiple selected asset accounts and their transactions,
+    /// plus any loans, Visa cards, bills, and savings goals tied to those accounts.
+    static func scopedFinance(
+        for selectedAccounts: [Account],
+        transactions: [MoneyTransaction],
+        accounts: [Account],
+        budgets: [Budget],
+        goals: [SavingsGoal],
+        bills: [Bill],
+        now: Date = .now,
+        sharedExpenseOverlay: SharedExpenseOverlay? = nil
+    ) -> Finance {
+        let selectedIDs = Set(selectedAccounts.map(\.id))
+        let primaryLiquidID = accounts.first(where: { $0.kind == .bank })?.id
+            ?? accounts.first(where: { $0.kind.isLiquid })?.id
+        let isPrimaryIncluded = primaryLiquidID.map { selectedIDs.contains($0) } ?? false
+
+        let scopedTxs = transactions.filter { tx in
+            (tx.accountID.map(selectedIDs.contains) == true)
+                || (tx.toAccountID.map(selectedIDs.contains) == true)
+        }
         let linkedLoans = accounts.filter {
-            $0.kind == .loan && ($0.loanAutoDeductAccountID == account.id || ($0.loanAutoDeductAccountID == nil && isPrimary))
+            $0.kind == .loan && (($0.loanAutoDeductAccountID.map(selectedIDs.contains) == true) || ($0.loanAutoDeductAccountID == nil && isPrimaryIncluded))
         }
         let linkedCards = accounts.filter {
-            $0.kind == .creditCard && ($0.loanAutoDeductAccountID == account.id || ($0.loanAutoDeductAccountID == nil && isPrimary))
+            $0.kind == .creditCard && (($0.loanAutoDeductAccountID.map(selectedIDs.contains) == true) || ($0.loanAutoDeductAccountID == nil && isPrimaryIncluded))
         }
-        var seenIDs: Set<UUID> = [account.id]
-        var scopedAccounts: [Account] = [account]
+        var seenIDs: Set<UUID> = selectedIDs
+        var scopedAccounts: [Account] = selectedAccounts
         for extra in (linkedLoans + linkedCards) where seenIDs.insert(extra.id).inserted {
             scopedAccounts.append(extra)
         }
@@ -387,18 +426,19 @@ enum FinancialProjectionEngine {
         let txByID = Dictionary(uniqueKeysWithValues: transactions.map { ($0.id, $0) })
         let scopedBills = bills.filter { bill in
             if let lastTxID = bill.lastPaidTxID, let paidAcc = txByID[lastTxID]?.accountID {
-                return paidAcc == account.id
+                return selectedIDs.contains(paidAcc)
             }
-            if let linkedTx = transactions.first(where: { $0.billID == bill.id && $0.accountID != nil }) {
-                return linkedTx.accountID == account.id
+            if let linkedTx = transactions.first(where: { $0.billID == bill.id && $0.accountID != nil }),
+               let accID = linkedTx.accountID {
+                return selectedIDs.contains(accID)
             }
-            return isPrimary
+            return isPrimaryIncluded
         }
         let scopedGoals = goals.filter { goal in
             if let linked = goal.linkedAccountID {
-                return linked == account.id
+                return selectedIDs.contains(linked)
             }
-            return isPrimary
+            return isPrimaryIncluded
         }
 
         return Finance(
@@ -418,12 +458,21 @@ enum FinancialProjectionEngine {
         transactions: [MoneyTransaction],
         accounts: [Account]
     ) -> [MoneyTransaction] {
-        let primaryLiquidID = resolveMainAccount(from: accounts)?.id
-            ?? accounts.first(where: { $0.kind == .bank })?.id
+        scopedVisaTransactions(for: [account], transactions: transactions, accounts: accounts)
+    }
+
+    /// Extracts approved spending transactions placed on Visa / credit cards linked to `selectedAccounts`.
+    static func scopedVisaTransactions(
+        for selectedAccounts: [Account],
+        transactions: [MoneyTransaction],
+        accounts: [Account]
+    ) -> [MoneyTransaction] {
+        let selectedIDs = Set(selectedAccounts.map(\.id))
+        let primaryLiquidID = accounts.first(where: { $0.kind == .bank })?.id
             ?? accounts.first(where: { $0.kind.isLiquid })?.id
-        let isPrimary = (account.id == primaryLiquidID)
+        let isPrimaryIncluded = primaryLiquidID.map { selectedIDs.contains($0) } ?? false
         let cardIDs = Set(accounts.filter {
-            $0.kind == .creditCard && ($0.loanAutoDeductAccountID == account.id || ($0.loanAutoDeductAccountID == nil && isPrimary))
+            $0.kind == .creditCard && (($0.loanAutoDeductAccountID.map(selectedIDs.contains) == true) || ($0.loanAutoDeductAccountID == nil && isPrimaryIncluded))
         }.map(\.id))
         guard !cardIDs.isEmpty else { return [] }
         return transactions.filter { tx in
@@ -547,9 +596,9 @@ enum FinancialProjectionEngine {
         let cardIDs = Set(creditCards.map(\.id))
         let currentVisaBalance = creditCards.reduce(0.0) { $0 + $1.cardUsedBalance }
 
-        let rawStartingBalance = f.liquidBalance > 0 || f.accounts.contains(where: { $0.kind.isLiquid })
-            ? f.liquidBalance
-            : f.totalAssets
+        let rawStartingBalance = f.totalAssets > 0 || f.accounts.contains(where: { !$0.kind.isLiability })
+            ? f.totalAssets
+            : f.liquidBalance
         let startingBalance = rawStartingBalance - currentVisaBalance
 
         // Lookback window (up to 90 days) for historical salary & same-account discretionary spending averages

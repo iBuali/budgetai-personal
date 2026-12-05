@@ -753,6 +753,41 @@ final class SharedExpenseAdjustmentStore {
         defaults.removeObject(forKey: monitoredReviewKey)
     }
 
+    func restoreFromBackup(
+        adjustments incomingAdjustments: [SharedExpenseAdjustment],
+        predictions incomingPredictions: [SharedExpensePrediction],
+        suggestions incomingSuggestions: [SharedExpenseSuggestion],
+        monitoredReviewIDs incomingMonitored: [UUID],
+        replace: Bool
+    ) {
+        if replace {
+            self.adjustments = incomingAdjustments
+            self.predictions = incomingPredictions
+            self.suggestions = incomingSuggestions
+            self.monitoredReviewTransactionIDs = Set(incomingMonitored)
+        } else {
+            let existingAdjIDs = Set(self.adjustments.map(\.id))
+            for item in incomingAdjustments where !existingAdjIDs.contains(item.id) {
+                self.adjustments.append(item)
+            }
+            let existingPredIDs = Set(self.predictions.map(\.transactionID))
+            for item in incomingPredictions where !existingPredIDs.contains(item.transactionID) {
+                self.predictions.append(item)
+            }
+            let existingSugIDs = Set(self.suggestions.map(\.id))
+            for item in incomingSuggestions where !existingSugIDs.contains(item.id) {
+                self.suggestions.append(item)
+            }
+            for id in incomingMonitored {
+                self.monitoredReviewTransactionIDs.insert(id)
+            }
+        }
+        persistAdjustments()
+        persistPredictions()
+        persistSuggestions()
+        persistMonitoredReview()
+    }
+
     func makeOverlay(isEnabled: Bool = AppSettings.sharedExpenseIntelligenceEnabled) -> SharedExpenseOverlay {
         guard isEnabled else { return .empty }
         return SharedExpenseOverlay(adjustments: activeAdjustments)

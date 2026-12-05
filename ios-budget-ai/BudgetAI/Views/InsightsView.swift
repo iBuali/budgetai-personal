@@ -23,6 +23,7 @@ struct InsightsView: View {
     @Query private var goals: [SavingsGoal]
     @Query(sort: \Bill.nextDueDate) private var bills: [Bill]
     @AppStorage(Keys.currency) private var currency = "BHD"
+    @AppStorage(Keys.timeMachineAccountIDs) private var timeMachineAccountIDsRaw = ""
 
     private struct SummaryBadges: Equatable {
         var timeMachineBadge: String = "Forecast Ready"
@@ -51,19 +52,20 @@ struct InsightsView: View {
         hasher.combine(alertStateStore.readIDs.count)
         hasher.combine(alertStateStore.dismissedIDs.count)
         hasher.combine(currency)
+        hasher.combine(timeMachineAccountIDsRaw)
         hasher.combine(appState.dataVersion)
         return hasher.finalize()
     }
 
     private func recomputeSummaryBadges() {
         let fullFinance = Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
-        let mainAccount = FinancialProjectionEngine.resolveMainAccount(from: accounts)
-        let scopedFinance = mainAccount.map {
-            FinancialProjectionEngine.scopedFinance(for: $0, transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
-        } ?? fullFinance
-        let visaTxs = mainAccount.map {
-            FinancialProjectionEngine.scopedVisaTransactions(for: $0, transactions: transactions, accounts: accounts)
-        } ?? []
+        let selectedAssets = FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts)
+        let scopedFinance = !selectedAssets.isEmpty
+            ? FinancialProjectionEngine.scopedFinance(for: selectedAssets, transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
+            : fullFinance
+        let visaTxs = !selectedAssets.isEmpty
+            ? FinancialProjectionEngine.scopedVisaTransactions(for: selectedAssets, transactions: transactions, accounts: accounts)
+            : []
         let previewProjection = FinancialProjectionEngine.project(finance: scopedFinance, period: .oneMonth, currency: currency, visaTransactions: visaTxs)
         let activeAlerts = FinancialAlertsEngine.generate(
             finance: fullFinance,

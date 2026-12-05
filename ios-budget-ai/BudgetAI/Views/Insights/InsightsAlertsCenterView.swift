@@ -20,13 +20,13 @@ struct InsightsAlertsCenterView: View {
 
     var body: some View {
         let f = Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
-        let mainAccount = FinancialProjectionEngine.resolveMainAccount(from: accounts)
-        let scopedFinance = mainAccount.map {
-            FinancialProjectionEngine.scopedFinance(for: $0, transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
-        } ?? f
-        let visaTxs = mainAccount.map {
-            FinancialProjectionEngine.scopedVisaTransactions(for: $0, transactions: transactions, accounts: accounts)
-        } ?? []
+        let selectedAssets = FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts)
+        let scopedFinance = !selectedAssets.isEmpty
+            ? FinancialProjectionEngine.scopedFinance(for: selectedAssets, transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
+            : f
+        let visaTxs = !selectedAssets.isEmpty
+            ? FinancialProjectionEngine.scopedVisaTransactions(for: selectedAssets, transactions: transactions, accounts: accounts)
+            : []
         let projection = FinancialProjectionEngine.project(
             finance: scopedFinance,
             period: .oneMonth,

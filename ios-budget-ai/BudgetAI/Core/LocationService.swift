@@ -92,7 +92,7 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
         return await reverseGeocode(location: loc, fallbackPlaceName: fallbackPlaceName, maxWaitSeconds: 0.8)
     }
 
-    func reverseGeocode(location: CLLocation, fallbackPlaceName: String? = nil, maxWaitSeconds: Double = 0.8) async -> TransactionLocationData {
+    func reverseGeocode(location: CLLocation, fallbackPlaceName: String? = nil, maxWaitSeconds: Double = 2.5) async -> TransactionLocationData {
         var placeName = fallbackPlaceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var addressParts: [String] = []
 

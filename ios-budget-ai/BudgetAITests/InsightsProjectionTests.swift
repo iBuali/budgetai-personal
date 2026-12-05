@@ -351,4 +351,79 @@ struct InsightsProjectionTests {
             $0.title.contains("AirPods Pro")
         }))
     }
+
+    @Test func timeMachineSupportsMultipleAssetsIncludingInvestments() {
+        let now = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 12, day: 4, hour: 12))!
+        let bank = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 885.0)
+        let gold = Account(name: "Gold", kind: .investment, institution: "", balance: 800.0)
+        let excludedBank = Account(name: "Khaleeji", kind: .bank, institution: "Khaleeji", balance: 4000.0)
+
+        let prevIDs = UserDefaults.standard.string(forKey: Keys.timeMachineAccountIDs)
+        let prevMain = UserDefaults.standard.string(forKey: Keys.timeMachineMainAccountID)
+        defer {
+            UserDefaults.standard.set(prevIDs, forKey: Keys.timeMachineAccountIDs)
+            UserDefaults.standard.set(prevMain, forKey: Keys.timeMachineMainAccountID)
+        }
+
+        AppSettings.setTimeMachineAccountIDs([bank.id, gold.id])
+        let resolved = FinancialProjectionEngine.resolveTimeMachineAccounts(from: [bank, gold, excludedBank])
+        #expect(resolved.count == 2)
+        #expect(resolved.contains(where: { $0.id == bank.id }))
+        #expect(resolved.contains(where: { $0.id == gold.id }))
+
+        let scoped = FinancialProjectionEngine.scopedFinance(
+            for: resolved,
+            transactions: [],
+            accounts: [bank, gold, excludedBank],
+            budgets: [],
+            goals: [],
+            bills: [],
+            now: now,
+            sharedExpenseOverlay: .empty
+        )
+        let proj = FinancialProjectionEngine.project(finance: scoped, period: .oneMonth, currency: "BHD")
+        #expect(abs(proj.startingBalance - 1685.0) < 0.01)
+    }
+
+    @Test func safeToSpendSavingsCommitmentReflectsLiveGoalTransactions() {
+        let now = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 12, day: 4, hour: 12))!
+        let bank = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 1500.0)
+        let goal = SavingsGoal(name: "House 2027", symbol: "house.fill", target: 5700.0, saved: 0, targetDate: now.addingTimeInterval(365 * 86_400), monthlyCommitment: 475.0)
+
+        let tx = MoneyTransaction(amount: 503.0, isIncome: false, merchant: "House Savings", category: .savings, date: now, source: .sms, accountID: bank.id)
+        tx.goalID = goal.id
+
+        let f = Finance(transactions: [tx], accounts: [bank], budgets: [], goals: [goal], bills: [], now: now, sharedExpenseOverlay: .empty)
+        #expect(abs(f.savingsRemaining - 0.0) < 0.01)
+        #expect(abs(f.safeToSpend.savings - 0.0) < 0.01)
+    }
+
+    @Test func locationRuleMatchesRoadAddressCoordinatesAndGpsDrift() {
+        let store = TransactionRuleStore(defaults: UserDefaults(suiteName: "falak.test.rules.\(UUID().uuidString)")!)
+        let tx = MoneyTransaction(amount: 5.0, isIncome: false, merchant: "IBAN ending 0000", category: .other, date: .now, source: .sms)
+        tx.locationName = "IBAN ending 0000"
+        tx.locationAddress = "Rayya Highway, Road 1705, Manama, Bahrain"
+        tx.latitude = 26.2701
+        tx.longitude = 50.6609
+
+        let roadRule = TransactionRule(
+            name: "Road 1705 Rule",
+            conditions: [RuleCondition(field: .location, value: "Road 1705", displayValue: "Road 1705")],
+            actions: RuleActions(setCategoryRaw: SpendCategory.groceries.rawValue)
+        )
+        let coordRule = TransactionRule(
+            name: "Coords Rule",
+            conditions: [RuleCondition(field: .location, value: "26.27012, 50.66092", displayValue: "26.27012, 50.66092", latitude: 26.27012, longitude: 50.66092, radiusMeters: 10.0)],
+            actions: RuleActions(setCategoryRaw: SpendCategory.shopping.rawValue)
+        )
+        let typedCoordRule = TransactionRule(
+            name: "Typed Coords Rule",
+            conditions: [RuleCondition(field: .location, value: "26.2701, 50.6609", displayValue: "26.2701, 50.6609")],
+            actions: RuleActions(setCategoryRaw: SpendCategory.dining.rawValue)
+        )
+
+        #expect(store.matches(rule: roadRule, context: RuleEvaluationContext(from: tx)))
+        #expect(store.matches(rule: coordRule, context: RuleEvaluationContext(from: tx)))
+        #expect(store.matches(rule: typedCoordRule, context: RuleEvaluationContext(from: tx)))
+    }
 }

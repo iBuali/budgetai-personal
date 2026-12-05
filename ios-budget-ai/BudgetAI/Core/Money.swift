@@ -22,6 +22,7 @@ enum Keys {
     static let appearanceMode = "appearanceMode"
     static let sharedExpenseIntelligenceEnabled = "sharedExpenseIntelligenceEnabled"
     static let timeMachineMainAccountID = "timeMachineMainAccountID"
+    static let timeMachineAccountIDs = "timeMachineAccountIDs"
 }
 
 enum AppSettings {
@@ -33,8 +34,41 @@ enum AppSettings {
     static var sharedExpenseIntelligenceEnabled: Bool { UserDefaults.standard.object(forKey: Keys.sharedExpenseIntelligenceEnabled) as? Bool ?? true }
     /// Empty string means "detect automatically".
     static var smsAccountID: UUID? { UUID(uuidString: UserDefaults.standard.string(forKey: Keys.smsAccountID) ?? "") }
-    /// Explicit single main account chosen for FALAK Time Machine forecasting.
+    /// Legacy single main account key kept in sync with `timeMachineAccountIDs.first`.
     static var timeMachineMainAccountID: UUID? { UUID(uuidString: UserDefaults.standard.string(forKey: Keys.timeMachineMainAccountID) ?? "") }
+    /// Asset accounts explicitly selected for FALAK Time Machine forecasting (supports multiple assets).
+    static var timeMachineAccountIDs: [UUID] {
+        let raw = UserDefaults.standard.string(forKey: Keys.timeMachineAccountIDs) ?? ""
+        let parsed = parseTimeMachineAccountIDs(raw)
+        if !parsed.isEmpty { return parsed }
+        if let legacy = timeMachineMainAccountID { return [legacy] }
+        return []
+    }
+
+    static func parseTimeMachineAccountIDs(_ raw: String) -> [UUID] {
+        var seen: Set<UUID> = []
+        var result: [UUID] = []
+        for token in raw.split(separator: ",") {
+            if let id = UUID(uuidString: String(token).trimmingCharacters(in: .whitespacesAndNewlines)),
+               seen.insert(id).inserted {
+                result.append(id)
+            }
+        }
+        return result
+    }
+
+    static func encodeTimeMachineAccountIDs(_ ids: [UUID]) -> String {
+        var seen: Set<UUID> = []
+        let unique = ids.filter { seen.insert($0).inserted }
+        return unique.map(\.uuidString).joined(separator: ",")
+    }
+
+    static func setTimeMachineAccountIDs(_ ids: [UUID]) {
+        var seen: Set<UUID> = []
+        let unique = ids.filter { seen.insert($0).inserted }
+        UserDefaults.standard.set(unique.map(\.uuidString).joined(separator: ","), forKey: Keys.timeMachineAccountIDs)
+        UserDefaults.standard.set(unique.first?.uuidString ?? "", forKey: Keys.timeMachineMainAccountID)
+    }
 }
 
 enum Money {

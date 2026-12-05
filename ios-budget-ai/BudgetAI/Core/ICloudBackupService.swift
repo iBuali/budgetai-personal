@@ -145,6 +145,7 @@ struct BackupSettingsRecord: Codable, Hashable, Sendable {
     var budgetAlerts: Bool
     var smsAutoApprove: Bool
     var smsSyncBalance: Bool
+    var sharedExpenseIntelligenceEnabled: Bool?
 }
 
 struct BudgetAIBackupSnapshot: Codable, Sendable {
@@ -158,6 +159,10 @@ struct BudgetAIBackupSnapshot: Codable, Sendable {
     var customCategories: [BackupCategoryRecord]
     var rules: [TransactionRule]
     var settings: BackupSettingsRecord
+    var sharedExpenseAdjustments: [SharedExpenseAdjustment]?
+    var sharedExpensePredictions: [SharedExpensePrediction]?
+    var sharedExpenseSuggestions: [SharedExpenseSuggestion]?
+    var sharedExpenseMonitoredReviewIDs: [UUID]?
 }
 
 // MARK: - Backup Schedules & Status
@@ -594,7 +599,8 @@ final class ICloudBackupService {
                 billReminders: UserDefaults.standard.bool(forKey: Keys.billReminders),
                 budgetAlerts: UserDefaults.standard.bool(forKey: Keys.budgetAlerts),
                 smsAutoApprove: AppSettings.smsAutoApprove,
-                smsSyncBalance: AppSettings.smsSyncBalance
+                smsSyncBalance: AppSettings.smsSyncBalance,
+                sharedExpenseIntelligenceEnabled: AppSettings.sharedExpenseIntelligenceEnabled
             )
 
             let backupID = UUID()
@@ -623,6 +629,7 @@ final class ICloudBackupService {
                 filename: filename
             )
 
+            let sharedStore = SharedExpenseAdjustmentStore.shared
             var snapshot = BudgetAIBackupSnapshot(
                 manifest: manifest,
                 accounts: backupAccounts,
@@ -633,7 +640,11 @@ final class ICloudBackupService {
                 netWorthSnapshots: backupSnapshots,
                 customCategories: backupCategories,
                 rules: rules,
-                settings: settings
+                settings: settings,
+                sharedExpenseAdjustments: sharedStore.adjustments,
+                sharedExpensePredictions: sharedStore.predictions,
+                sharedExpenseSuggestions: sharedStore.suggestions,
+                sharedExpenseMonitoredReviewIDs: Array(sharedStore.monitoredReviewTransactionIDs)
             )
 
             // Encode payload
@@ -915,9 +926,23 @@ final class ICloudBackupService {
             UserDefaults.standard.set(snapshot.settings.budgetAlerts, forKey: Keys.budgetAlerts)
             UserDefaults.standard.set(snapshot.settings.smsAutoApprove, forKey: Keys.smsAutoApprove)
             UserDefaults.standard.set(snapshot.settings.smsSyncBalance, forKey: Keys.smsSyncBalance)
+            if let sharedEnabled = snapshot.settings.sharedExpenseIntelligenceEnabled {
+                UserDefaults.standard.set(sharedEnabled, forKey: Keys.sharedExpenseIntelligenceEnabled)
+            }
+
+            // I. Restore Shared Expense Intelligence adjustments, predictions, suggestions & review flags
+            SharedExpenseAdjustmentStore.shared.restoreFromBackup(
+                adjustments: snapshot.sharedExpenseAdjustments ?? [],
+                predictions: snapshot.sharedExpensePredictions ?? [],
+                suggestions: snapshot.sharedExpenseSuggestions ?? [],
+                monitoredReviewIDs: snapshot.sharedExpenseMonitoredReviewIDs ?? [],
+                replace: mode == .replace
+            )
 
             try context.save()
+            Ledger.reconcileSavingsGoals(context: context)
             Ledger.recordSnapshot(context: context)
+            Ledger.notifyDataChanged()
             Notifier.rescheduleBills((try? context.fetch(FetchDescriptor<Bill>())) ?? [])
 
             return summary

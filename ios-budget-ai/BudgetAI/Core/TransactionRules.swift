@@ -491,6 +491,7 @@ struct RuleEvaluationContext {
     var smsSender: String?
     var accountID: UUID?
     var locationName: String?
+    var locationAddress: String? = nil
     var latitude: Double?
     var longitude: Double?
     var amount: Double
@@ -520,6 +521,7 @@ struct RuleEvaluationContext {
         self.smsSender = tx.smsSender
         self.accountID = tx.accountID
         self.locationName = tx.locationName
+        self.locationAddress = tx.locationAddress
         self.latitude = tx.latitude
         self.longitude = tx.longitude
         self.amount = tx.amount
@@ -541,6 +543,7 @@ struct RuleEvaluationContext {
         smsSender: String? = nil,
         accountID: UUID? = nil,
         locationName: String? = nil,
+        locationAddress: String? = nil,
         latitude: Double? = nil,
         longitude: Double? = nil,
         amount: Double,
@@ -560,6 +563,7 @@ struct RuleEvaluationContext {
         self.smsSender = smsSender
         self.accountID = accountID
         self.locationName = locationName
+        self.locationAddress = locationAddress
         self.latitude = latitude
         self.longitude = longitude
         self.amount = amount
@@ -689,11 +693,20 @@ final class TransactionRuleStore {
 
         let hasCoords = (tx.latitude != nil && tx.longitude != nil)
         let locName = tx.locationName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if hasCoords || (locName != nil && !locName!.isEmpty) {
-            let placeName = (locName != nil && !locName!.isEmpty) ? locName! : "GPS Location"
+        let locAddr = tx.locationAddress?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hasCoords || (locName != nil && !locName!.isEmpty) || (locAddr != nil && !locAddr!.isEmpty) {
+            let merchantTrimmed = tx.merchant.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isFallbackName = (locName ?? "").isEmpty || locName!.caseInsensitiveCompare(merchantTrimmed) == .orderedSame
+            let placeName: String = {
+                if !isFallbackName, let locName { return locName }
+                if let locAddr, !locAddr.isEmpty { return locAddr }
+                if let locName, !locName.isEmpty { return locName }
+                return "GPS Location"
+            }()
+            let defaultRadius: Double = 10.0
             let display: String = {
                 if hasCoords {
-                    return "\(placeName) (within 10m)"
+                    return "\(placeName) (within \(Int(defaultRadius))m)"
                 } else {
                     return placeName
                 }
@@ -704,7 +717,7 @@ final class TransactionRuleStore {
                 displayValue: display,
                 latitude: tx.latitude,
                 longitude: tx.longitude,
-                radiusMeters: 10.0
+                radiusMeters: defaultRadius
             ))
         }
 
@@ -1097,20 +1110,44 @@ final class TransactionRuleStore {
             return acct.uuidString.caseInsensitiveCompare(target) == .orderedSame
 
         case .location:
-            // 1. Primary matching: GPS coordinates and radius-based distance
-            if let ruleLat = condition.latitude, let ruleLon = condition.longitude {
+            // 1. Primary matching: GPS coordinates (stored on rule OR typed as "lat, lon" in rule value)
+            let ruleCoords: (Double, Double)? = {
+                if let lat = condition.latitude, let lon = condition.longitude {
+                    return (lat, lon)
+                }
+                return Self.parseCoordinatePair(target)
+            }()
+            if let (ruleLat, ruleLon) = ruleCoords {
                 if let txLat = context.latitude, let txLon = context.longitude {
                     let distanceMeters = Self.distanceBetween(lat1: ruleLat, lon1: ruleLon, lat2: txLat, lon2: txLon)
                     let allowedRadius = condition.radiusMeters > 0 ? condition.radiusMeters : 10.0
-                    return distanceMeters <= allowedRadius
+                    if distanceMeters <= allowedRadius {
+                        return true
+                    }
                 }
-                // If transaction lacks coordinates, do not trigger false positive based solely on name
-                return false
+                if condition.latitude != nil {
+                    // If GPS rule had coordinates and transaction has a matching street/place name, allow exact address/name fallback
+                    // only when transaction lacks coordinates altogether.
+                    if context.latitude != nil && context.longitude != nil {
+                        return false
+                    }
+                }
             }
 
-            // 2. Fallback for legacy rules without coordinates: match location place name
-            if let loc = context.locationName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !loc.isEmpty {
-                if loc == targetLower || loc.contains(targetLower) || targetLower.contains(loc) {
+            // 2. Road / street / address / place-name matching (supports both locationName and locationAddress)
+            guard !targetLower.isEmpty else { return false }
+            let candidateLocations: [String] = [
+                context.locationName,
+                context.locationAddress,
+                context.latitude.flatMap { lat in
+                    context.longitude.map { lon in String(format: "%.4f, %.4f", lat, lon) }
+                }
+            ]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+
+            for candidate in candidateLocations {
+                if candidate == targetLower || candidate.contains(targetLower) || targetLower.contains(candidate) {
                     return true
                 }
             }
@@ -1165,6 +1202,22 @@ final class TransactionRuleStore {
             let n = context.note.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return !n.isEmpty && (n == targetLower || n.contains(targetLower))
         }
+    }
+
+    /// Parses `"lat, lon"` strings (e.g. `"26.2701, 50.6609"`) into a coordinate pair.
+    static func parseCoordinatePair(_ text: String) -> (Double, Double)? {
+        let parts = text
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard parts.count == 2,
+              let lat = Double(parts[0]),
+              let lon = Double(parts[1]),
+              (-90.0...90.0).contains(lat),
+              (-180.0...180.0).contains(lon),
+              abs(lat) > 0.0001 || abs(lon) > 0.0001 else {
+            return nil
+        }
+        return (lat, lon)
     }
 
     // MARK: Applying Best-Matching Rule (Specificity-Based)

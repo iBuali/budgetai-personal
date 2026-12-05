@@ -248,7 +248,26 @@ struct Finance {
         }
     }
 
-    var savingsRemaining: Double { goals.reduce(0) { $0 + $1.remainingCommitment(now: now) } }
+    var savingsRemaining: Double {
+        var linkedAllTimeByGoal: [UUID: Double] = [:]
+        var linkedCycleByGoal: [UUID: Double] = [:]
+        for tx in transactions where !tx.isPending {
+            guard let gid = tx.goalID, tx.amount > 0 else { continue }
+            linkedAllTimeByGoal[gid, default: 0] += tx.amount
+            if thisMonth.contains(tx.date) {
+                linkedCycleByGoal[gid, default: 0] += tx.amount
+            }
+        }
+        return goals.reduce(0) { total, g in
+            let effectiveSaved = max(g.saved, linkedAllTimeByGoal[g.id] ?? 0)
+            if g.target > 0 && effectiveSaved >= g.target {
+                return total
+            }
+            let paidThisCycle = max(g.contributedThisMonth(now: now), linkedCycleByGoal[g.id] ?? 0)
+            let remaining = max(0, g.monthlyCommitment - paidThisCycle)
+            return total + remaining
+        }
+    }
 
     var safeToSpend: SafeToSpend {
         SafeToSpend(spendable: totalAssets, billsDue: billsDueRestOfMonth, essentials: essentialsRemaining,

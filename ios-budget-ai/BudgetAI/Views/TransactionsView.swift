@@ -2044,6 +2044,24 @@ struct TransactionDetailView: View {
                 )
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
+                .task(id: "\(tx.id.uuidString)-\(tx.latitude ?? 0)-\(tx.longitude ?? 0)") {
+                    guard let lat = tx.latitude, let lon = tx.longitude,
+                          (tx.locationAddress?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) else {
+                        return
+                    }
+                    let resolved = await LocationService.shared.reverseGeocode(
+                        location: CLLocation(latitude: lat, longitude: lon),
+                        fallbackPlaceName: tx.locationName ?? tx.merchant,
+                        maxWaitSeconds: 2.5
+                    )
+                    if let addr = resolved.address, !addr.isEmpty {
+                        tx.locationAddress = addr
+                        if (tx.locationName == nil || tx.locationName == tx.merchant), !resolved.name.isEmpty {
+                            tx.locationName = resolved.name
+                        }
+                        try? context.save()
+                    }
+                }
             } else {
                 Button {
                     showLocationPicker = true
