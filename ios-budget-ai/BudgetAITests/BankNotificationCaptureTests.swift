@@ -28,7 +28,7 @@ struct BankNotificationCaptureTests {
         return context
     }
 
-    @Test func bankNotificationAppIdentifierInfersBahrainBanksAndExtractsDetails() async {
+    @Test func bankNotificationAppIdentifierInfersBahrainBanksAndExtractsDetails() async throws {
         let context = makeCleanContext()
 
         let bbkAcc = Account(name: "BBK Main", kind: .bank, institution: "BBK", balance: 1000.0)
@@ -116,7 +116,7 @@ struct BankNotificationCaptureTests {
         #expect(refundTx.smsBank == "NBB")
     }
 
-    @Test func smsThenBankNotificationEnrichesExistingTransactionWithoutDuplicating() async {
+    @Test func smsThenBankNotificationEnrichesExistingTransactionWithoutDuplicating() async throws {
         let context = makeCleanContext()
 
         let bankAcc = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 500.0)
@@ -166,7 +166,7 @@ struct BankNotificationCaptureTests {
         #expect(provenance["merchant"] == TxSource.bankNotification.rawValue)
     }
 
-    @Test func notificationThenSMSEnrichesMissingBalanceAndPreservesSingleRecord() async {
+    @Test func notificationThenSMSEnrichesMissingBalanceAndPreservesSingleRecord() async throws {
         let context = makeCleanContext()
 
         let bbkAcc = Account(name: "BBK", kind: .bank, institution: "BBK", balance: 1000.0)
