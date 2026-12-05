@@ -76,7 +76,7 @@ struct TxFilterState: Equatable, Hashable {
             let hitTo = tx.toAccountID.map(accounts.contains) ?? false
             if !hit && !hitTo { return false }
         }
-        if smsOnly && tx.source != .sms { return false }
+        if smsOnly && !tx.source.isBankAlert { return false }
         if duplicatesOnly && !tx.isPossibleDuplicate { return false }
         return true
     }
@@ -740,7 +740,7 @@ struct TransactionsView: View {
                 if let cat = map[tx.merchant], cat != .other {
                     tx.category = cat
                     tx.aiCategorized = true
-                    if tx.source == .sms && tx.smsTransactionType == .unknown {
+                    if tx.source.isBankAlert && tx.smsTransactionType == .unknown {
                         tx.smsTransactionType = tx.isIncome ? .income : .expense
                     }
                     count += 1
@@ -1034,7 +1034,7 @@ struct TransactionDetailView: View {
     private var account: Account? { accounts.first { $0.id == tx.accountID } }
     private var toAccount: Account? { accounts.first { $0.id == tx.toAccountID } }
     private var isAccountTransfer: Bool { tx.isTransfer && tx.toAccountID != nil }
-    private var isSMSTransaction: Bool { tx.source == .sms || tx.smsTransactionType != nil }
+    private var isSMSTransaction: Bool { tx.source.isBankAlert || tx.smsTransactionType != nil }
 
     private var matchedRecipientAccount: Account? {
         let targetSuffix = resolvedTransferParties.recipientSuffix ?? tx.smsRecipientSuffix

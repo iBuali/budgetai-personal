@@ -32,10 +32,10 @@ enum Ledger {
         if tx.isSpending {
             result.alerts = checkBudgetAlerts(for: tx.category, context: context)
         }
-        if !tx.isIncome && (tx.source == .sms || tx.source == .manual) {
+        if !tx.isIncome && (tx.source.isBankAlert || tx.source == .manual) {
             _ = matchAndPayBillFromSMS(tx, context: context)
         }
-        if !tx.isIncome && (tx.source == .sms || tx.source == .manual || tx.source == .transfer) {
+        if !tx.isIncome && (tx.source.isBankAlert || tx.source == .manual || tx.source == .transfer) {
             _ = matchAndApplyLoanInstallment(for: tx, context: context)
         }
         recordSnapshot(context: context)

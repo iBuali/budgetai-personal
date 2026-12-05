@@ -58,6 +58,67 @@ struct AddBankSMSIntent: AppIntent {
     }
 }
 
+/// Run from an iOS Shortcuts automation or Shortcut workflow to import a bank app notification.
+struct AddBankNotificationIntent: AppIntent {
+    static let title: LocalizedStringResource = "Add Bank Notification"
+    static let description = IntentDescription("Reads a banking app notification and enriches or records the transaction in FALAK without duplicating SMS alerts.")
+    static let openAppWhenRun: Bool = false
+
+    @Parameter(
+        title: "Notification Title (Optional)",
+        description: "Title of the banking app notification (used to help identify bank name, card, or transaction type)."
+    )
+    var notificationTitle: String?
+
+    @Parameter(title: "Notification Body", inputOptions: String.IntentInputOptions(multiline: true))
+    var notificationBody: String
+
+    @Parameter(
+        title: "Source App Identifier (Optional)",
+        description: "Bundle ID or app name of the banking app (e.g. BBK, BisB, NBB, BenefitPay)."
+    )
+    var sourceAppIdentifier: String?
+
+    @Parameter(
+        title: "Received Date (Optional)",
+        description: "Timestamp when the notification arrived."
+    )
+    var receivedDate: Date?
+
+    @Parameter(
+        title: "Location (Optional)",
+        description: "Optional place name from Shortcuts 'Get Current Location'."
+    )
+    var location: String?
+
+    @Parameter(title: "Latitude (Optional)")
+    var latitude: Double?
+
+    @Parameter(title: "Longitude (Optional)")
+    var longitude: Double?
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Add \(\.$notificationBody) (\(\.$notificationTitle)) from \(\.$sourceAppIdentifier) to FALAK")
+    }
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let input = TransactionCaptureInput(
+            source: .bankNotification,
+            title: notificationTitle,
+            body: notificationBody,
+            sourceAppIdentifier: sourceAppIdentifier,
+            receivedDate: receivedDate,
+            location: location,
+            latitude: latitude,
+            longitude: longitude,
+            autoCaptureLocation: true
+        )
+        let outcome = await SMSImporter.importCapture(input, context: DataStore.shared.mainContext)
+        return .result(dialog: IntentDialog(stringLiteral: outcome.message))
+    }
+}
+
 struct BudgetShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
@@ -69,6 +130,15 @@ struct BudgetShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "Add Bank SMS",
             systemImageName: "message.badge.filled.fill"
+        )
+        AppShortcut(
+            intent: AddBankNotificationIntent(),
+            phrases: [
+                "Add bank notification to \(.applicationName)",
+                "Import banking alert in \(.applicationName)"
+            ],
+            shortTitle: "Add Bank Notification",
+            systemImageName: "app.badge.fill"
         )
     }
 }

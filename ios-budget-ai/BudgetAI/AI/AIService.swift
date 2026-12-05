@@ -355,6 +355,7 @@ struct SMSImportOutcome {
     var usedAI = false
     var learnedMerchant = false
     var flaggedDuplicate = false
+    var enrichedExisting = false
     var alerts: [String] = []
     var pending = false
     var balanceSynced: Double?
@@ -362,6 +363,31 @@ struct SMSImportOutcome {
 }
 
 enum SMSImporter {
+    /// Shared capture entry point for both SMS and iOS Shortcuts bank notification automations.
+    static func importCapture(
+        _ input: TransactionCaptureInput,
+        context: ModelContext
+    ) async -> SMSImportOutcome {
+        let inferredBank = input.manualBank?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? input.manualBank
+            : TransactionCaptureInput.inferBank(fromAppIdentifier: input.sourceAppIdentifier, title: input.title)
+        let effectiveSender = input.sender ?? input.sourceAppIdentifier
+        return await importText(
+            input.composedText,
+            context: context,
+            forceApprove: input.forceApprove,
+            accountID: input.accountID,
+            sender: effectiveSender,
+            manualBank: inferredBank,
+            location: input.location,
+            latitude: input.latitude,
+            longitude: input.longitude,
+            autoCaptureLocation: input.autoCaptureLocation,
+            source: input.source,
+            captureInput: input
+        )
+    }
+
     /// - Parameter forceApprove: manual paste from inside the app is applied immediately when confidence is high/medium.
     ///   Uncertain/unknown messages (`requiresReview == true`) are always kept pending for user review.
     static func importText(
@@ -374,13 +400,15 @@ enum SMSImporter {
         location: String? = nil,
         latitude: Double? = nil,
         longitude: Double? = nil,
-        autoCaptureLocation: Bool = false
+        autoCaptureLocation: Bool = false,
+        source: TxSource = .sms,
+        captureInput: TransactionCaptureInput? = nil
     ) async -> SMSImportOutcome {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return SMSImportOutcome(message: "The message was empty.") }
         CategoryRegistry.shared.reload(context: context)
 
-        let chunks = SMSParser.splitBatch(trimmed)
+        let chunks = source == .sms ? SMSParser.splitBatch(trimmed) : [trimmed]
         if chunks.count > 1 {
             return await importBatch(
                 chunks,
@@ -392,7 +420,8 @@ enum SMSImporter {
                 location: location,
                 latitude: latitude,
                 longitude: longitude,
-                autoCaptureLocation: autoCaptureLocation
+                autoCaptureLocation: autoCaptureLocation,
+                source: source
             )
         }
 
@@ -406,7 +435,9 @@ enum SMSImporter {
             location: location,
             latitude: latitude,
             longitude: longitude,
-            autoCaptureLocation: autoCaptureLocation
+            autoCaptureLocation: autoCaptureLocation,
+            source: source,
+            captureInput: captureInput
         )
     }
 
@@ -420,7 +451,8 @@ enum SMSImporter {
         location: String? = nil,
         latitude: Double? = nil,
         longitude: Double? = nil,
-        autoCaptureLocation: Bool = false
+        autoCaptureLocation: Bool = false,
+        source: TxSource = .sms
     ) async -> SMSImportOutcome {
         var imported: [MoneyTransaction] = []
         var anyAI = false
@@ -441,7 +473,8 @@ enum SMSImporter {
                 location: location,
                 latitude: latitude,
                 longitude: longitude,
-                autoCaptureLocation: autoCaptureLocation
+                autoCaptureLocation: autoCaptureLocation,
+                source: source
             )
             if let tx = single.transaction {
                 if !imported.contains(where: { $0.id == tx.id }) {
@@ -490,7 +523,9 @@ enum SMSImporter {
         location: String? = nil,
         latitude: Double? = nil,
         longitude: Double? = nil,
-        autoCaptureLocation: Bool = false
+        autoCaptureLocation: Bool = false,
+        source: TxSource = .sms,
+        captureInput: TransactionCaptureInput? = nil
     ) async -> SMSImportOutcome {
         if let reason = SMSParser.nonTransactionReason(trimmed) {
             return SMSImportOutcome(message: reason)
@@ -783,13 +818,79 @@ enum SMSImporter {
             }
         }
 
+        let activeCaptureInput = captureInput ?? TransactionCaptureInput(
+            source: source,
+            body: trimmed,
+            receivedDate: p.date,
+            sender: resolvedSender,
+            manualBank: resolvedSMSBank,
+            accountID: target
+        )
+        let extracted = BankNotificationExtractor.extract(from: activeCaptureInput, parsed: p)
+        let resolvedReference = extracted.referenceNumber ?? p.referenceNumber
+        let resolvedOwnSuffix = extracted.ownAccountSuffix ?? p.accountSuffix ?? matchingDigits
+        let resolvedCptySuffix = extracted.counterpartyAccountSuffix ?? p.recipientSuffix
+        let resolvedDate = p.date ?? activeCaptureInput.receivedDate ?? .now
+
+        let resolvedMerchant: String = {
+            let preferred = extracted.merchantName ?? extracted.recipientName ?? extracted.senderName
+            if TransactionEnrichmentEngine.isGenericMerchant(p.merchant), let preferred, !TransactionEnrichmentEngine.isGenericMerchant(preferred) {
+                return preferred
+            }
+            if source == .bankNotification, let preferred, !TransactionEnrichmentEngine.isGenericMerchant(preferred),
+               p.merchant.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(resolvedSMSBank ?? "") == .orderedSame {
+                return preferred
+            }
+            return p.merchant
+        }()
+
+        // Cross-source duplicate detection & enrichment:
+        // If SMS and bank notification arrive for the same transaction, enrich the existing record instead of duplicating.
+        let matchWindowStart = Calendar.current.date(byAdding: .day, value: -2, to: resolvedDate) ?? resolvedDate
+        let matchWindowEnd = Calendar.current.date(byAdding: .day, value: 2, to: resolvedDate) ?? resolvedDate
+        let existingCandidates = (try? context.fetch(FetchDescriptor<MoneyTransaction>(
+            predicate: #Predicate { $0.date >= matchWindowStart && $0.date <= matchWindowEnd },
+            sortBy: [SortDescriptor(\.date, order: .reverse)]
+        ))) ?? []
+        if let matchedExisting = TransactionEnrichmentEngine.findMatchingTransaction(
+            parsed: p,
+            extracted: extracted,
+            bank: resolvedSMSBank,
+            accountID: target,
+            date: resolvedDate,
+            in: existingCandidates
+        ) {
+            _ = TransactionEnrichmentEngine.enrich(
+                existing: matchedExisting,
+                input: activeCaptureInput,
+                parsed: p,
+                extracted: extracted,
+                resolvedBank: resolvedSMSBank,
+                resolvedAccountID: target
+            )
+            try? context.save()
+            Ledger.notifyDataChanged()
+            return SMSImportOutcome(
+                transaction: matchedExisting,
+                batchTransactions: [matchedExisting],
+                usedAI: usedAI,
+                learnedMerchant: learnedMerchant,
+                flaggedDuplicate: true,
+                enrichedExisting: true,
+                alerts: [],
+                pending: matchedExisting.isPending,
+                balanceSynced: nil,
+                message: "Enriched existing transaction · \(matchedExisting.merchant)"
+            )
+        }
+
         let tx = MoneyTransaction(
             amount: p.amount,
             isIncome: p.isIncome,
-            merchant: p.merchant,
+            merchant: resolvedMerchant,
             category: p.category,
-            date: p.date ?? .now,
-            source: .sms,
+            date: resolvedDate,
+            source: source,
             accountID: target
         )
         tx.subcategory = p.subcategory
@@ -801,12 +902,28 @@ enum SMSImporter {
         tx.smsTransactionType = p.transactionType
         tx.smsConfidence = p.confidence
         tx.smsClassificationReason = p.classificationReason
-        tx.smsReference = p.referenceNumber
-        tx.smsAccountSuffix = p.accountSuffix ?? matchingDigits
-        tx.smsRecipientSuffix = p.recipientSuffix
+        tx.smsReference = resolvedReference
+        tx.smsAccountSuffix = resolvedOwnSuffix
+        tx.smsRecipientSuffix = resolvedCptySuffix
         tx.toAccountID = p.toAccountID
         tx.goalID = p.goalID
         tx.smsBalanceIsCardLimit = p.balanceIsCardLimit || isCardPayment
+        tx.counterpartySenderName = extracted.senderName
+        tx.counterpartyRecipientName = extracted.recipientName
+        tx.senderAccountOrIBAN = extracted.senderAccountOrIBAN
+        tx.recipientAccountOrIBAN = extracted.recipientAccountOrIBAN
+        if source == .bankNotification {
+            tx.notificationTitle = activeCaptureInput.title
+            tx.notificationBody = activeCaptureInput.body
+            tx.notificationAppID = activeCaptureInput.sourceAppIdentifier
+            tx.notificationReceivedAt = activeCaptureInput.receivedDate ?? resolvedDate
+        }
+        tx.fieldProvenanceRaw = TransactionEnrichmentEngine.initialProvenance(
+            for: source,
+            parsed: p,
+            extracted: extracted,
+            resolvedBank: resolvedSMSBank
+        )
 
         // Attach automatically resolved purchase location
         if let loc = resolvedLocationData ?? LocationService.inferLocation(from: trimmed, merchant: tx.merchant) {
@@ -1021,7 +1138,7 @@ enum SMSImporter {
         let incomingTime = parsed.timeString ?? SMSParser.extractDateAndTime(in: rawSMS).time
         let incomingIsIncome = parsed.transactionType.isIncomeDirection
 
-        for existing in candidates where existing.source == .sms {
+        for existing in candidates where existing.source.isBankAlert {
             let existingRef = existing.smsReference?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !existingRef.isEmpty,
                   existingRef.caseInsensitiveCompare(incomingRef) == .orderedSame else { continue }
@@ -1183,7 +1300,7 @@ enum SMSImporter {
         if tx.smsTransactionType == .transferIn {
             return .transferIn
         }
-        guard tx.source == .sms || tx.source == .transfer else { return nil }
+        guard tx.source.isBankAlert || tx.source == .transfer else { return nil }
         if tx.category == .transfers {
             return tx.isIncome ? .transferIn : .transferOut
         }
@@ -1725,7 +1842,7 @@ enum SMSImporter {
 
         // 1. Backfill missing reference/suffix metadata from rawText, fix misclassified counterparty suffixes,
         // and auto-approve uncertain-format transactions that were kept as Other when bank & account are known.
-        for tx in allTxs where tx.source == .sms {
+        for tx in allTxs where tx.source.isBankAlert {
             guard let raw = tx.rawText, !raw.isEmpty else { continue }
             if (tx.smsReference?.isEmpty ?? true), let ref = SMSParser.referenceNumber(in: raw) {
                 tx.smsReference = ref
@@ -1955,7 +2072,7 @@ enum SMSImporter {
 
         // Reuse fetched allTxs (already sorted by date) and bucket by normalized reference code
         // so cross-bank and same-reference pairing run in linear time instead of O(N^2).
-        let smsTxs = allTxs.filter { $0.source == .sms }
+        let smsTxs = allTxs.filter { $0.source.isBankAlert }
         let cal = Calendar.current
 
         // 1b. Merge existing cross-bank / inter-account transfer SMS pairs that share the same reference, same amount, and same date & time

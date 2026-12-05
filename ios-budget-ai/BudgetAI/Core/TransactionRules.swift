@@ -1287,12 +1287,12 @@ final class TransactionRuleStore {
                 tx.toAccountID = nil
             } else if cat.isIncomeCategory {
                 tx.isIncome = true
-                if tx.source == .sms {
+                if tx.source.isBankAlert {
                     tx.smsTransactionType = .income
                 }
                 tx.toAccountID = nil
             } else {
-                if tx.source == .sms && (tx.smsTransactionType == nil || tx.smsTransactionType == .unknown || tx.smsTransactionType == .internalTransfer || tx.smsTransactionType == .transferOut || tx.smsTransactionType == .transferIn) {
+                if tx.source.isBankAlert && (tx.smsTransactionType == nil || tx.smsTransactionType == .unknown || tx.smsTransactionType == .internalTransfer || tx.smsTransactionType == .transferOut || tx.smsTransactionType == .transferIn) {
                     tx.smsTransactionType = tx.isIncome ? .income : .expense
                 }
                 tx.toAccountID = nil

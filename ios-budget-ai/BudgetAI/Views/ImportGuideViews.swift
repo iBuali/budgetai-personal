@@ -56,6 +56,23 @@ struct SMSSetupGuideView: View {
                      ? "Messages are read by your Gemini account for best accuracy."
                      : "Without Gemini connected, a built-in reader handles common bank and card alert formats.")
             }
+
+            Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Bank App Notification Action (Shortcuts)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                    Text("Use the \"Add Bank Notification\" action in Apple Shortcuts to pass Notification Title, Notification Body, Source App Identifier (e.g. BBK, BisB, NBB), and Received Date into FALAK. Duplicate alerts arriving via both SMS and banking app notification automatically merge and enrich one transaction record.")
+                        .font(.caption)
+                        .foregroundStyle(Theme.secondaryInk)
+                    Text("iOS Limitation: iOS 18–26 Shortcuts does not expose a built-in trigger that automatically intercepts third-party banking app push notifications. You can invoke \"Add Bank Notification\" from Apple Pay / Wallet Transaction automations, Share Sheet, or OS notification triggers if supported on future iOS versions.")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryInk)
+                }
+                .padding(.vertical, 4)
+            } header: {
+                Text("Bank App Notifications")
+            }
         }
         .scrollContentBackground(.hidden)
         .canvasBackground()

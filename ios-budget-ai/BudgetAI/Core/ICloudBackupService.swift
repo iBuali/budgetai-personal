@@ -81,6 +81,16 @@ struct BackupTransactionRecord: Codable, Hashable, Sendable {
     var locationAddress: String?
     var latitude: Double?
     var longitude: Double?
+    var rawText: String?
+    var counterpartySenderName: String?
+    var counterpartyRecipientName: String?
+    var senderAccountOrIBAN: String?
+    var recipientAccountOrIBAN: String?
+    var notificationTitle: String?
+    var notificationBody: String?
+    var notificationAppID: String?
+    var notificationReceivedAt: Date?
+    var fieldProvenanceRaw: String?
 }
 
 struct BackupBudgetRecord: Codable, Hashable, Sendable {
@@ -529,7 +539,17 @@ final class ICloudBackupService {
                     locationName: $0.locationName,
                     locationAddress: $0.locationAddress,
                     latitude: $0.latitude,
-                    longitude: $0.longitude
+                    longitude: $0.longitude,
+                    rawText: $0.rawText,
+                    counterpartySenderName: $0.counterpartySenderName,
+                    counterpartyRecipientName: $0.counterpartyRecipientName,
+                    senderAccountOrIBAN: $0.senderAccountOrIBAN,
+                    recipientAccountOrIBAN: $0.recipientAccountOrIBAN,
+                    notificationTitle: $0.notificationTitle,
+                    notificationBody: $0.notificationBody,
+                    notificationAppID: $0.notificationAppID,
+                    notificationReceivedAt: $0.notificationReceivedAt,
+                    fieldProvenanceRaw: $0.fieldProvenanceRaw
                 )
             }
 
@@ -854,6 +874,16 @@ final class ICloudBackupService {
                 tx.locationAddress = txRec.locationAddress
                 tx.latitude = txRec.latitude
                 tx.longitude = txRec.longitude
+                tx.rawText = txRec.rawText
+                tx.counterpartySenderName = txRec.counterpartySenderName
+                tx.counterpartyRecipientName = txRec.counterpartyRecipientName
+                tx.senderAccountOrIBAN = txRec.senderAccountOrIBAN
+                tx.recipientAccountOrIBAN = txRec.recipientAccountOrIBAN
+                tx.notificationTitle = txRec.notificationTitle
+                tx.notificationBody = txRec.notificationBody
+                tx.notificationAppID = txRec.notificationAppID
+                tx.notificationReceivedAt = txRec.notificationReceivedAt
+                tx.fieldProvenanceRaw = txRec.fieldProvenanceRaw ?? ""
 
                 context.insert(tx)
                 summary.restoredTransactionsCount += 1

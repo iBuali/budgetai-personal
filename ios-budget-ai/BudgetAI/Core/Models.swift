@@ -477,11 +477,17 @@ final class Account {
 
 enum TxSource: String, CaseIterable {
     case manual, sms, bank, bill, transfer
+    case bankNotification = "BANK_NOTIFICATION"
+
+    var isBankAlert: Bool {
+        self == .sms || self == .bankNotification
+    }
 
     var title: String {
         switch self {
         case .manual: "Added manually"
         case .sms: "Imported from bank SMS"
+        case .bankNotification: "Imported from bank notification"
         case .bank: "Synced from bank"
         case .bill: "Bill payment"
         case .transfer: "Transfer"
@@ -492,6 +498,7 @@ enum TxSource: String, CaseIterable {
         switch self {
         case .manual: "hand.tap.fill"
         case .sms: "message.fill"
+        case .bankNotification: "app.badge.fill"
         case .bank: "building.columns.fill"
         case .bill: "calendar"
         case .transfer: "arrow.left.arrow.right"
@@ -631,6 +638,24 @@ final class MoneyTransaction {
     var latitude: Double?
     /// Longitude coordinate for the transaction location.
     var longitude: Double?
+    /// Counterparty person/entity sending funds in an incoming transfer (distinct from SMS sender ID/bank).
+    var counterpartySenderName: String? = nil
+    /// Counterparty person/entity receiving funds in an outgoing transfer or Fawri+.
+    var counterpartyRecipientName: String? = nil
+    /// Full or masked sender account number / IBAN extracted from SMS or bank notification.
+    var senderAccountOrIBAN: String? = nil
+    /// Full or masked recipient account number / IBAN extracted from SMS or bank notification.
+    var recipientAccountOrIBAN: String? = nil
+    /// Original title from an iOS Shortcuts bank notification automation, if any.
+    var notificationTitle: String? = nil
+    /// Original body from an iOS Shortcuts bank notification automation, if any.
+    var notificationBody: String? = nil
+    /// Source application bundle identifier / name captured for a bank notification.
+    var notificationAppID: String? = nil
+    /// Timestamp when the bank notification was received.
+    var notificationReceivedAt: Date? = nil
+    /// Compact JSON dictionary mapping enriched field names to source provenance ("sms" / "BANK_NOTIFICATION").
+    var fieldProvenanceRaw: String = ""
 
     var hasLocation: Bool {
         if let lat = latitude, let lon = longitude, abs(lat) > 0.0001 || abs(lon) > 0.0001 {
@@ -743,7 +768,7 @@ final class MoneyTransaction {
 
     /// Specific review reasons if this SMS transaction needs attention before approval.
     func reviewReasons(accounts: [Account]) -> [String] {
-        guard source == .sms else { return isPending ? ["Waiting for approval"] : [] }
+        guard source.isBankAlert else { return isPending ? ["Waiting for approval"] : [] }
         var reasons: [String] = []
         let hasMatchedAccount = accountID != nil && (accounts.isEmpty || accounts.contains(where: { $0.id == accountID }))
 
@@ -794,7 +819,7 @@ final class MoneyTransaction {
 
     /// True if this transaction meets the quarantine criteria (unknown bank or unmatched account).
     var isUnmatchedOrUncertain: Bool {
-        guard source == .sms else { return isPending }
+        guard source.isBankAlert else { return isPending }
         let bankClean = smsBank?.trimmingCharacters(in: .whitespacesAndNewlines)
         let bankUnknown = accountID == nil && (bankClean == nil || bankClean?.isEmpty == true || bankClean?.lowercased().contains("unknown") == true)
         let accountUnmatched = accountID == nil

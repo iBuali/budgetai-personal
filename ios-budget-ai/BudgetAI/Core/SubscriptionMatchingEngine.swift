@@ -869,7 +869,7 @@ enum SubscriptionMatchingEngine {
             providerName: signal.provider
         )
         newBill.referenceHints = signal.identifierTokens
-        newBill.markPaid(date: tx.date, method: tx.source == .sms ? .autoSMS : .manual, amount: tx.amount, txID: tx.id)
+        newBill.markPaid(date: tx.date, method: tx.source.isBankAlert ? .autoSMS : .manual, amount: tx.amount, txID: tx.id)
         context.insert(newBill)
 
         tx.billID = newBill.id
@@ -915,7 +915,7 @@ enum SubscriptionMatchingEngine {
         }
         bill.referenceHints = Array(hints.suffix(12))
 
-        bill.markPaid(date: tx.date, method: tx.source == .sms ? .autoSMS : .manual, amount: tx.amount, txID: tx.id)
+        bill.markPaid(date: tx.date, method: tx.source.isBankAlert ? .autoSMS : .manual, amount: tx.amount, txID: tx.id)
 
         tx.billID = bill.id
         tx.billExpectedAmount = bill.amount

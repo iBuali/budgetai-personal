@@ -632,7 +632,7 @@ struct AccountEditor: View {
         let trimmedMatch = target.smsMatch.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedMatch.isEmpty {
             let txs = (try? context.fetch(FetchDescriptor<MoneyTransaction>())) ?? []
-            for tx in txs where tx.source == .sms && tx.accountID == nil && tx.toAccountID != target.id {
+            for tx in txs where tx.source.isBankAlert && tx.accountID == nil && tx.toAccountID != target.id {
                 let raw = tx.rawText ?? ""
                 guard !raw.contains("\n\n---\n\n") else { continue }
                 let reparsedSuffix = raw.isEmpty ? nil : SMSParser.extractSuffixes(in: raw).accountSuffix
