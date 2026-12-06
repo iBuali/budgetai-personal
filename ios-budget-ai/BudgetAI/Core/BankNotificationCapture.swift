@@ -1,6 +1,184 @@
 import Foundation
 import SwiftData
 
+// MARK: - Tiered IBAN & Payment-Rail Matching
+
+/// Matches full IBANs, masked IBANs (`BH85BIBB******3876`), and trailing suffixes against `Account.iban` and `Account.smsMatch`.
+enum IBANMatcher {
+
+    static let ibanBankCodeMap: [String: String] = [
+        "BIBB": "BisB",
+        "ABCO": "ila",
+        "ILAB": "ila",
+        "BBKU": "BBK",
+        "NBOB": "NBB",
+        "KHCB": "Khaleeji",
+        "ALSA": "Al Salam",
+        "KFHB": "KFH",
+        "KFHO": "KFH",
+        "AUBB": "AUB",
+        "FIBB": "Ithmaar",
+        "SCBL": "Standard Chartered",
+        "CITI": "Citi",
+        "HSBC": "HSBC",
+        "BMUS": "Bank Muscat",
+        "ARAB": "Arab Bank"
+    ]
+
+    static func cleanFull(_ raw: String) -> String {
+        SMSParser.normalizeText(raw)
+            .uppercased()
+            .filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// Normalizes a potentially masked IBAN/card token (`BH85BIBB******3876` or `BH69ALSA00219XXXXX0020`),
+    /// turning mask symbols (`*`, `•`, `#`, lowercase `x`, or runs of 2+ `X`) into `*`.
+    static func cleanMasked(_ raw: String) -> String {
+        var s = SMSParser.normalizeText(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.replacingOccurrences(of: #"[*•#]+"#, with: "*", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"x{1,}|X{2,}"#, with: "*", options: .regularExpression)
+        s = s.uppercased().filter { $0.isLetter || $0.isNumber || $0 == "*" }
+        while s.contains("**") {
+            s = s.replacingOccurrences(of: "**", with: "*")
+        }
+        return s
+    }
+
+    static func bankCode(fromIBAN token: String?) -> String? {
+        guard let token else { return nil }
+        let clean = cleanMasked(token)
+        guard clean.count >= 8 else { return nil }
+        let chars = Array(clean)
+        guard chars[0].isLetter, chars[1].isLetter else { return nil }
+        let code = String(chars[4..<8])
+        guard code.allSatisfy(\.isLetter) else { return nil }
+        return code
+    }
+
+    static func bankName(fromIBAN token: String?) -> String? {
+        guard let code = bankCode(fromIBAN: token) else { return nil }
+        return ibanBankCodeMap[code]
+    }
+
+    static func isPaymentRailBank(_ bank: String?) -> Bool {
+        guard let lower = bank?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !lower.isEmpty else {
+            return false
+        }
+        return lower == "benefitpay" || lower == "benefit" || lower == "fawri" || lower == "fawri+" || lower == "apple pay"
+    }
+
+    private static func trailingDigits(of maskedOrFull: String) -> String {
+        var digits = ""
+        for ch in maskedOrFull.reversed() {
+            if ch.isNumber {
+                digits.insert(ch, at: digits.startIndex)
+            } else {
+                break
+            }
+        }
+        return digits
+    }
+
+    private static func prefixBeforeMask(_ masked: String) -> String {
+        guard let starIdx = masked.firstIndex(of: "*") else { return "" }
+        return String(masked[..<starIdx])
+    }
+
+    /// Returns a confidence score `0...100` for how accurately `token` identifies `account`.
+    static func matchScore(account: Account, token: String?) -> Int {
+        guard account.kind != .loan, let token else { return 0 }
+        let tokenClean = cleanMasked(token)
+        guard !tokenClean.isEmpty else { return 0 }
+
+        let accIBAN = cleanFull(account.iban)
+        let tokenFull = tokenClean.contains("*") ? "" : cleanFull(token)
+        let tokenSuffix4 = BankNotificationExtractor.suffixDigits(of: token)
+        let tokenTrailing = trailingDigits(of: tokenClean)
+        let tokenCode = bankCode(fromIBAN: tokenClean)
+        let tokenBank = tokenCode.flatMap { ibanBankCodeMap[$0] }
+        let accCode = bankCode(fromIBAN: accIBAN)
+
+        var bestScore = 0
+
+        if !accIBAN.isEmpty {
+            // If both carry an explicit 4-letter IBAN bank code and they differ, never match!
+            if let tCode = tokenCode, let aCode = accCode, tCode != aCode {
+                return 0
+            }
+            // 1. Exact full IBAN match
+            if !tokenFull.isEmpty && tokenFull.count >= 12 && accIBAN == tokenFull {
+                return 100
+            }
+            // 2. Masked IBAN match (e.g. BH85BIBB******3876 against full IBAN BH85BIBB00100001233876)
+            if tokenClean.contains("*") {
+                let prefix = prefixBeforeMask(tokenClean)
+                if prefix.count >= 6, tokenTrailing.count >= 4,
+                   accIBAN.hasPrefix(prefix), accIBAN.hasSuffix(tokenTrailing) {
+                    bestScore = max(bestScore, 95)
+                } else if let tCode = tokenCode, let aCode = accCode, tCode == aCode,
+                          tokenTrailing.count >= 4, accIBAN.hasSuffix(tokenTrailing) {
+                    bestScore = max(bestScore, 88)
+                } else if tokenCode == nil, tokenTrailing.count >= 4, accIBAN.hasSuffix(tokenTrailing) {
+                    bestScore = max(bestScore, 70)
+                }
+            } else if tokenClean.allSatisfy(\.isNumber), tokenClean.count >= 4, accIBAN.hasSuffix(tokenClean) {
+                bestScore = max(bestScore, 65)
+            } else if let d = tokenSuffix4, tokenCode == nil, accIBAN.hasSuffix(d) {
+                bestScore = max(bestScore, 60)
+            }
+        }
+
+        // 3. Fallback / reinforcement using `account.smsMatch`
+        let smsMatchClean = account.smsMatch.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !smsMatchClean.isEmpty {
+            let queryForSMSMatch: String? = (!tokenTrailing.isEmpty && tokenTrailing.count >= 4) ? tokenTrailing : tokenSuffix4
+            let smsExactFull = !tokenFull.isEmpty && tokenFull.count >= 12 && cleanFull(smsMatchClean) == tokenFull
+            let smsMatchedDigits = queryForSMSMatch.map { SMSParser.digitsMatch(accountMatch: smsMatchClean, query: $0) } ?? false
+
+            if smsExactFull {
+                bestScore = max(bestScore, 98)
+            } else if smsMatchedDigits {
+                if let tBank = tokenBank {
+                    if SMSParser.accountMatchesBank(account, bank: tBank) {
+                        bestScore = max(bestScore, 82)
+                    } else if SMSParser.bankName(forAccount: account) != nil {
+                        // Different bank owning an account with the same last 4 digits — do not collide
+                        return 0
+                    } else {
+                        bestScore = max(bestScore, 55)
+                    }
+                } else {
+                    bestScore = max(bestScore, 55)
+                }
+            }
+        }
+
+        return bestScore
+    }
+
+    static func bestMatchingAccount(
+        forToken token: String?,
+        in accounts: [Account],
+        excluding excludedID: UUID? = nil,
+        minimumScore: Int = 50
+    ) -> Account? {
+        guard let token, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let scored: [(account: Account, score: Int)] = accounts.compactMap { acc in
+            if let excludedID, acc.id == excludedID { return nil }
+            let score = matchScore(account: acc, token: token)
+            return score >= minimumScore ? (acc, score) : nil
+        }
+        guard !scored.isEmpty else { return nil }
+        return scored.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if lhs.account.kind.isLiquid != rhs.account.kind.isLiquid {
+                return lhs.account.kind.isLiquid
+            }
+            return lhs.account.createdAt < rhs.account.createdAt
+        }.first?.account
+    }
+}
+
 // MARK: - Shared Transaction Capture Input (SMS + Bank Notification)
 
 /// Shared input passed into FALAK's existing `SMSImporter` + `SMSParser` pipeline
@@ -187,8 +365,8 @@ enum BankNotificationExtractor {
 
     private static func extractReference(in text: String) -> String? {
         let patterns = [
-            #"(?i)\b(?:ref(?:erence)?(?:\s*(?:no\.?|number|#|id))?|rrn|txn\s*id|trx\s*(?:ref|id|no)?)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-]{4,31})\b"#,
-            #"(?:رقم\s+المرجع|المرجع)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-]{4,31})"#
+            #"(?i)\b(?:ref(?:erence)?(?:\s*(?:no\.?|number|#|id))?|rrn|txn\s*id|trx\s*(?:ref|id|no)?)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-]{4,40})\b"#,
+            #"(?:رقم\s+المرجع|المرجع)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-]{4,40})"#
         ]
         for pat in patterns {
             if let regex = try? NSRegularExpression(pattern: pat),
@@ -305,7 +483,8 @@ enum BankNotificationExtractor {
         let explicitSource = firstToken(
             in: text,
             patterns: [
-                #"(?i)\b(?:from\s+(?:your\s+)?(?:account|acct|a/c|card|iban)|debited\s+from|charged\s+to|using\s+(?:card|account|a/c)|card\s+ending(?:\s+in|\s+with)?|account\s+ending(?:\s+in|\s+with)?|a/c)\s*[:#\-]?\s*([A-Z0-9\*\-]{4,26})"#
+                #"(?i)\bfrom\s+iban\s*[:#\-]?\s*([A-Z]{2}[A-Z0-9\*\-•xX]{6,34})"#,
+                #"(?i)\b(?:from\s+(?:your\s+)?(?:account|acct|a/c|card|iban)|debited\s+from|charged\s+to|using\s+(?:card|account|a/c)|card\s+ending(?:\s+in|\s+with)?|account\s+ending(?:\s+in|\s+with)?|a/c)\s*[:#\-]?\s*([A-Z0-9\*\-•xX]{4,34})"#
             ]
         )
 
@@ -313,7 +492,8 @@ enum BankNotificationExtractor {
         let explicitDest = firstToken(
             in: text,
             patterns: [
-                #"(?i)\b(?:to\s+(?:beneficiary\s+|recipient\s+)?(?:account|acct|a/c|iban)|beneficiary\s+(?:account|iban)|recipient\s+(?:account|iban)|credited\s+to\s+(?:your\s+)?(?:account|acct|a/c|card|iban)|iban\s+ending(?:\s+in|\s+with)?)\s*[:#\-]?\s*([A-Z0-9\*\-]{4,26})"#
+                #"(?i)\bto\s+iban\s*[:#\-]?\s*([A-Z]{2}[A-Z0-9\*\-•xX]{6,34})"#,
+                #"(?i)\b(?:to\s+(?:beneficiary\s+|recipient\s+)?(?:account|acct|a/c|iban)|beneficiary\s+(?:account|iban)|recipient\s+(?:account|iban)|credited\s+to\s+(?:your\s+)?(?:account|acct|a/c|card|iban)|iban\s+ending(?:\s+in|\s+with)?)\s*[:#\-]?\s*([A-Z0-9\*\-•xX]{4,34})"#
             ]
         )
 
@@ -321,7 +501,7 @@ enum BankNotificationExtractor {
         let genericIBAN = firstToken(
             in: text,
             patterns: [
-                #"(?i)\biban\s*[:#\-]?\s*([A-Z]{2}[A-Z0-9\*\-]{4,26})"#
+                #"(?i)\biban\s*[:#\-]?\s*([A-Z]{2}[A-Z0-9\*\-•xX]{6,34})"#
             ]
         )
 
@@ -427,38 +607,59 @@ enum TransactionEnrichmentEngine {
         let incomingIsIncome = parsed.transactionType.isIncomeDirection || parsed.isIncome
         let incomingBank = bank?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        // Pass 1: Strongest match — exact reference number + compatible amount & direction
+        // Pass 1: Strongest match — exact/compatible reference number + matching amount & compatible direction/internal-transfer
         if !incomingRef.isEmpty {
             for tx in existing {
                 if incomingSource == .sms && tx.source == .sms { continue }
                 guard let txRef = tx.smsReference?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                       !txRef.isEmpty,
-                      txRef == incomingRef else { continue }
+                      referencesAreCompatible(txRef, incomingRef) else { continue }
                 guard abs(tx.amount - parsed.amount) < 0.001 else { continue }
-                guard isDirectionCompatible(existing: tx, incomingIsIncome: incomingIsIncome, incomingType: parsed.transactionType) else {
+                guard isMatchCompatible(
+                    existing: tx,
+                    incomingIsIncome: incomingIsIncome,
+                    incomingType: parsed.transactionType,
+                    incomingCategory: parsed.category,
+                    extracted: extracted,
+                    accountID: accountID,
+                    hasCompatibleReference: true
+                ) else {
                     continue
                 }
                 return tx
             }
         }
 
-        // Pass 2: Same bank/account + exact amount + same direction within ±15 min (or same day when lacking time-of-day)
+        // Pass 2: Same bank/account/IBAN + exact amount + compatible direction/transfer within ±15 min (or same day when lacking time-of-day)
         let cal = Calendar.current
         let incomingHasExplicitTime = parsed.timeString != nil || hasNonMidnightTime(date, calendar: cal)
 
         for tx in existing {
             if incomingSource == .sms && tx.source == .sms { continue }
             guard abs(tx.amount - parsed.amount) < 0.001 else { continue }
-            guard isDirectionCompatible(existing: tx, incomingIsIncome: incomingIsIncome, incomingType: parsed.transactionType) else {
+            guard isMatchCompatible(
+                existing: tx,
+                incomingIsIncome: incomingIsIncome,
+                incomingType: parsed.transactionType,
+                incomingCategory: parsed.category,
+                extracted: extracted,
+                accountID: accountID,
+                hasCompatibleReference: false
+            ) else {
                 continue
             }
 
-            // Never merge two transactions that carry different explicit references
+            let timeDiff = abs(tx.date.timeIntervalSince(date))
+
+            // Never merge two same-source transactions that carry different explicit references.
+            // Across different sources (SMS vs bank notification), allow matching within ±5 min when IBANs/accounts corroborate.
             if !incomingRef.isEmpty,
                let txRef = tx.smsReference?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                !txRef.isEmpty,
-               txRef != incomingRef {
-                continue
+               !referencesAreCompatible(txRef, incomingRef) {
+                if tx.source == incomingSource { continue }
+                let sharesIBANOrTransferEndpoint = hasSharedIBANOrEndpoint(existing: tx, extracted: extracted, accountID: accountID)
+                guard sharesIBANOrTransferEndpoint && timeDiff <= 5 * 60 else { continue }
             }
 
             // Bank must not conflict
@@ -468,17 +669,23 @@ enum TransactionEnrichmentEngine {
                 continue
             }
 
-            // Account must not conflict
+            // Account must not conflict (note: internal transfers match either `accountID` OR `toAccountID`)
+            let isInternalPair = (tx.category == .internalTransfer || tx.smsTransactionType == .internalTransfer || parsed.transactionType == .internalTransfer)
+            let isTransferOppositePair = tx.isIncome != incomingIsIncome
+                && (tx.category.isTransferCategory || (tx.smsTransactionType?.isTransferType ?? false))
+                && (parsed.category.isTransferCategory || parsed.transactionType.isTransferType)
             if let a1 = accountID, let a2 = tx.accountID, a1 != a2 {
-                continue
+                if !(isInternalPair && tx.toAccountID == a1) && !isTransferOppositePair {
+                    continue
+                }
             }
-            if let s1 = extracted.ownAccountSuffix, !s1.isEmpty,
+            if !isInternalPair && !isTransferOppositePair,
+               let s1 = extracted.ownAccountSuffix, !s1.isEmpty,
                let s2 = tx.smsAccountSuffix, !s2.isEmpty,
                !SMSParser.digitsMatch(accountMatch: s1, query: s2) {
                 continue
             }
 
-            let timeDiff = abs(tx.date.timeIntervalSince(date))
             let txHasExplicitTime = hasNonMidnightTime(tx.date, calendar: cal)
             let isTimeMatch: Bool
             if incomingHasExplicitTime && txHasExplicitTime {
@@ -488,7 +695,7 @@ enum TransactionEnrichmentEngine {
             }
             guard isTimeMatch else { continue }
 
-            // Require at least one reinforcing corroborator (same bank, same account/suffix, or matching merchant)
+            // Require at least one reinforcing corroborator (same bank, same account/suffix/IBAN, or matching merchant)
             let sameBank: Bool = {
                 guard let b1 = incomingBank, !b1.isEmpty,
                       let b2 = tx.smsBank?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !b2.isEmpty else {
@@ -496,7 +703,8 @@ enum TransactionEnrichmentEngine {
                 }
                 return banksAreCompatible(b1, b2)
             }()
-            let sameAccount = (accountID != nil && tx.accountID == accountID)
+            let sameAccount = (accountID != nil && (tx.accountID == accountID || (isInternalPair && tx.toAccountID == accountID)))
+                || hasSharedIBANOrEndpoint(existing: tx, extracted: extracted, accountID: accountID)
                 || (extracted.ownAccountSuffix != nil && tx.smsAccountSuffix != nil && SMSParser.digitsMatch(accountMatch: extracted.ownAccountSuffix!, query: tx.smsAccountSuffix!))
             let sameMerchant = !isGenericMerchant(tx.merchant) && !isGenericMerchant(parsed.merchant) &&
                 (tx.merchant.localizedCaseInsensitiveContains(parsed.merchant) || parsed.merchant.localizedCaseInsensitiveContains(tx.merchant))
@@ -522,13 +730,14 @@ enum TransactionEnrichmentEngine {
         let srcLabel = input.source.rawValue
         var provenance = decodeProvenance(existing.fieldProvenanceRaw)
 
-        // 1. Upgrade generic merchant or fill missing counterparty details
+        // 1. Upgrade generic merchant or fill missing counterparty details (never overwrite an internal transfer title)
+        let isInternal = existing.category == .internalTransfer || existing.smsTransactionType == .internalTransfer
         let betterName = extracted.merchantName
             ?? extracted.recipientName
             ?? extracted.senderName
             ?? (!isGenericMerchant(parsed.merchant) ? parsed.merchant : nil)
 
-        if let betterName, !betterName.isEmpty, !isGenericMerchant(betterName) {
+        if !isInternal, let betterName, !betterName.isEmpty, !isGenericMerchant(betterName) {
             if isGenericMerchant(existing.merchant) {
                 existing.merchant = betterName
                 provenance["merchant"] = srcLabel
@@ -563,12 +772,12 @@ enum TransactionEnrichmentEngine {
             provenance["recipientAccountOrIBAN"] = srcLabel
             changed = true
         }
-        if let ownSuffix = extracted.ownAccountSuffix, (existing.smsAccountSuffix?.isEmpty ?? true) {
+        if !isInternal, let ownSuffix = extracted.ownAccountSuffix, (existing.smsAccountSuffix?.isEmpty ?? true) {
             existing.smsAccountSuffix = ownSuffix
             provenance["smsAccountSuffix"] = srcLabel
             changed = true
         }
-        if let cptySuffix = extracted.counterpartyAccountSuffix, (existing.smsRecipientSuffix?.isEmpty ?? true) {
+        if !isInternal, let cptySuffix = extracted.counterpartyAccountSuffix, (existing.smsRecipientSuffix?.isEmpty ?? true) {
             existing.smsRecipientSuffix = cptySuffix
             provenance["smsRecipientSuffix"] = srcLabel
             changed = true
@@ -578,10 +787,17 @@ enum TransactionEnrichmentEngine {
             provenance["accountID"] = srcLabel
             changed = true
         }
-        if (existing.smsBank?.isEmpty ?? true), let resolvedBank, !resolvedBank.isEmpty {
+        if !isInternal, (existing.smsBank?.isEmpty ?? true), let resolvedBank, !resolvedBank.isEmpty {
             existing.smsBank = resolvedBank
             provenance["smsBank"] = srcLabel
             changed = true
+        }
+        if isInternal, let resolvedBank, !resolvedBank.isEmpty, !IBANMatcher.isPaymentRailBank(resolvedBank) {
+            let curBank = existing.smsBank ?? ""
+            if curBank.isEmpty || IBANMatcher.isPaymentRailBank(curBank) {
+                existing.smsBank = resolvedBank
+                changed = true
+            }
         }
 
         // 3. Transaction Reference & Balance
@@ -672,22 +888,74 @@ enum TransactionEnrichmentEngine {
         return str
     }
 
-    private static func isDirectionCompatible(
+    private static func isMatchCompatible(
         existing: MoneyTransaction,
         incomingIsIncome: Bool,
-        incomingType: SMSTransactionType
+        incomingType: SMSTransactionType,
+        incomingCategory: SpendCategory,
+        extracted: ExtractedTransactionDetails,
+        accountID: UUID?,
+        hasCompatibleReference: Bool
     ) -> Bool {
-        if existing.isIncome == incomingIsIncome { return true }
         if existing.smsTransactionType == .refund || incomingType == .refund {
             return existing.smsTransactionType == incomingType
+        }
+        if existing.category == .internalTransfer || existing.smsTransactionType == .internalTransfer || incomingType == .internalTransfer {
+            return true
+        }
+        if existing.isIncome == incomingIsIncome {
+            return true
+        }
+        // Opposite-direction transfer alerts for the same transaction (e.g. debit + credit legs -> internal transfer)
+        let bothTransfers = (existing.category.isTransferCategory || (existing.smsTransactionType?.isTransferType ?? false))
+            && (incomingCategory.isTransferCategory || incomingType.isTransferType)
+        if bothTransfers && (hasCompatibleReference || hasSharedIBANOrEndpoint(existing: existing, extracted: extracted, accountID: accountID)) {
+            return true
         }
         return false
     }
 
+    private static func hasSharedIBANOrEndpoint(
+        existing: MoneyTransaction,
+        extracted: ExtractedTransactionDetails,
+        accountID: UUID?
+    ) -> Bool {
+        if let accountID, existing.accountID == accountID || existing.toAccountID == accountID {
+            return true
+        }
+        let exTokens = [existing.senderAccountOrIBAN, existing.recipientAccountOrIBAN, existing.smsAccountSuffix, existing.smsRecipientSuffix]
+            .compactMap { BankNotificationExtractor.suffixDigits(of: $0) }
+        let inTokens = [extracted.senderAccountOrIBAN, extracted.recipientAccountOrIBAN, extracted.ownAccountSuffix, extracted.counterpartyAccountSuffix]
+            .compactMap { BankNotificationExtractor.suffixDigits(of: $0) }
+        return !exTokens.isEmpty && !Set(exTokens).isDisjoint(with: Set(inTokens))
+    }
+
+    private static func referencesAreCompatible(_ a: String, _ b: String) -> Bool {
+        let n1 = a.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let n2 = b.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !n1.isEmpty, !n2.isEmpty else { return false }
+        if n1 == n2 { return true }
+        if n1.count >= 6 && n2.contains(n1) { return true }
+        if n2.count >= 6 && n1.contains(n2) { return true }
+        let parts1 = Set(n1.split(separator: "-").map(String.init).filter { $0.count >= 6 })
+        let parts2 = Set(n2.split(separator: "-").map(String.init).filter { $0.count >= 6 })
+        return !parts1.isEmpty && !parts1.isDisjoint(with: parts2)
+    }
+
     private static func banksAreCompatible(_ a: String, _ b: String) -> Bool {
-        if a == b { return true }
-        let pair = Set([a, b])
-        return pair == Set(["ila", "bank abc"])
+        let n1 = a.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let n2 = b.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if n1 == n2 { return true }
+        let pair = Set([n1, n2])
+        if pair == Set(["ila", "bank abc"]) { return true }
+        if IBANMatcher.isPaymentRailBank(n1) || IBANMatcher.isPaymentRailBank(n2) { return true }
+        if n1.contains(" · ") && (n1.contains(n2) || (n2 == "bank abc" && n1.contains("ila")) || (n2 == "ila" && n1.contains("bank abc"))) {
+            return true
+        }
+        if n2.contains(" · ") && (n2.contains(n1) || (n1 == "bank abc" && n2.contains("ila")) || (n1 == "ila" && n2.contains("bank abc"))) {
+            return true
+        }
+        return false
     }
 
     private static func hasNonMidnightTime(_ date: Date, calendar cal: Calendar) -> Bool {

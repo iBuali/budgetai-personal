@@ -243,4 +243,185 @@ struct BankNotificationCaptureTests {
         let allTxs = (try? context.fetch(FetchDescriptor<MoneyTransaction>())) ?? []
         #expect(allTxs.count == 2)
     }
+
+    @Test func fullIBANAndMaskedPrefixSuffixMatchingResolvesAccurateAccount() async throws {
+        let context = makeCleanContext()
+
+        // Two bank accounts ending with the SAME last 4 digits ("3876") at different banks:
+        // Tiered Full IBAN matching must disambiguate BisB (BIBB) from BBK (BBKU).
+        let bbkSameTail = Account(name: "BBK Savings", kind: .bank, institution: "BBK", balance: 400.0)
+        bbkSameTail.iban = "BH22BBKU00100000993876"
+        let bisbAcc = Account(name: "BisB Current", kind: .bank, institution: "BisB", balance: 1000.0)
+        bisbAcc.iban = "BH85BIBB00100001233876"
+        let ilaAcc = Account(name: "ila Bank", kind: .bank, institution: "ila", balance: 500.0)
+        ilaAcc.iban = "BH79ABCO00100000991001"
+        context.insert(bbkSameTail)
+        context.insert(bisbAcc)
+        context.insert(ilaAcc)
+        try? context.save()
+
+        let accounts = [bbkSameTail, bisbAcc, ilaAcc]
+
+        // 1. Exact Full IBAN match
+        #expect(IBANMatcher.bestMatchingAccount(forToken: "BH85BIBB00100001233876", in: accounts)?.id == bisbAcc.id)
+        #expect(IBANMatcher.bestMatchingAccount(forToken: "BH79ABCO00100000991001", in: accounts)?.id == ilaAcc.id)
+
+        // 2. Masked prefix + bank code + last-4 match disambiguates matching trailing digits
+        #expect(IBANMatcher.bestMatchingAccount(forToken: "BH85BIBB******3876", in: accounts)?.id == bisbAcc.id)
+        #expect(IBANMatcher.bestMatchingAccount(forToken: "BH22BBKU******3876", in: accounts)?.id == bbkSameTail.id)
+        #expect(IBANMatcher.bestMatchingAccount(forToken: "BH79ABCO******1001", in: accounts)?.id == ilaAcc.id)
+
+        // 3. Single-sided incoming notification to ila (BH79ABCO******1001) from an external BisB IBAN (no matching BisB acc)
+        context.delete(bisbAcc)
+        try? context.save()
+
+        let externalIncoming = TransactionCaptureInput(
+            source: .bankNotification,
+            title: "BenefitPay",
+            body: """
+            FAWRI+ Payment - BD 6.0 was credited:
+            From IBAN: BH85BIBB******3876
+            To IBAN: BH79ABCO******1001
+            Reference no: 6378898449-BP1796572004A1MU
+            Credited on: 06/12/2026 18:46
+            """,
+            sourceAppIdentifier: "bh.benefit.benefitpay",
+            receivedDate: Date(),
+            forceApprove: true
+        )
+        // Here bbkSameTail ends in 3876 (BBKU) != BH85BIBB******3876 (BIBB), so ONLY To IBAN matches ilaAcc!
+        let outcome = await SMSImporter.importCapture(externalIncoming, context: context)
+        let tx = try #require(outcome.transaction)
+        #expect(tx.accountID == ilaAcc.id)
+        #expect(tx.category != .internalTransfer)
+        #expect(tx.isIncome)
+        #expect(!tx.isPending)
+    }
+
+    @Test func benefitPayDualNotificationsCreateSingleInternalTransferWithAccurateAccounts() async throws {
+        let context = makeCleanContext()
+
+        let bisbAcc = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 1000.0)
+        bisbAcc.iban = "BH85BIBB00100001233876"
+        let ilaAcc = Account(name: "ila", kind: .bank, institution: "ila", balance: 500.0)
+        ilaAcc.iban = "BH79ABCO00100000991001"
+        context.insert(bisbAcc)
+        context.insert(ilaAcc)
+        try? context.save()
+
+        let eventDate = Date(timeIntervalSince1970: 1_796_571_960) // 06/12/2026 18:46
+
+        let creditedNotification = TransactionCaptureInput(
+            source: .bankNotification,
+            title: "BenefitPay",
+            body: """
+            FAWRI+ Payment - BD 6.0 was credited:
+            From IBAN: BH85BIBB******3876
+            To IBAN: BH79ABCO******1001
+            Reference no: 6378898449-BP1796572004A1MU
+            Credited on: 06/12/2026 18:46
+            """,
+            sourceAppIdentifier: "bh.benefit.benefitpay",
+            receivedDate: eventDate,
+            forceApprove: true
+        )
+
+        let debitedNotification = TransactionCaptureInput(
+            source: .bankNotification,
+            title: "BenefitPay",
+            body: """
+            FAWRI+ Payment - BD 6.0 was debited:
+            From IBAN: BH85BIBB******3876
+            To IBAN: BH79ABCO******1001
+            Reference no: 6378898449-BP1796572004A1MU
+            Debited on: 06/12/2026 18:46
+            """,
+            sourceAppIdentifier: "bh.benefit.benefitpay",
+            receivedDate: eventDate,
+            forceApprove: true
+        )
+
+        let res1 = await SMSImporter.importCapture(creditedNotification, context: context)
+        let firstTx = try #require(res1.transaction)
+        #expect(firstTx.category == .internalTransfer)
+        #expect(firstTx.smsTransactionType == .internalTransfer)
+        #expect(!firstTx.isIncome)
+        #expect(firstTx.accountID == bisbAcc.id)
+        #expect(firstTx.toAccountID == ilaAcc.id)
+        #expect(!firstTx.isPending)
+
+        let res2 = await SMSImporter.importCapture(debitedNotification, context: context)
+        #expect(res2.enrichedExisting)
+        #expect(res2.transaction?.id == firstTx.id)
+
+        let allTxs = (try? context.fetch(FetchDescriptor<MoneyTransaction>())) ?? []
+        #expect(allTxs.count == 1)
+        #expect(abs(bisbAcc.balance - 994.0) < 0.01)
+        #expect(abs(ilaAcc.balance - 506.0) < 0.01)
+    }
+
+    @Test func benefitPayNotificationAndBankSMSEnrichWithoutConflict() async throws {
+        let context = makeCleanContext()
+
+        let bisbAcc = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 900.0)
+        bisbAcc.iban = "BH85BIBB00100001233876"
+        bisbAcc.smsMatch = "3876"
+        let ilaAcc = Account(name: "ila", kind: .bank, institution: "ila", balance: 500.0)
+        ilaAcc.iban = "BH79ABCO00100000991001"
+        ilaAcc.smsMatch = "1001"
+        context.insert(bisbAcc)
+        context.insert(ilaAcc)
+        try? context.save()
+
+        let eventDate = Date(timeIntervalSince1970: 1_796_571_960)
+
+        // 1. BenefitPay notification arrives first
+        let notif = TransactionCaptureInput(
+            source: .bankNotification,
+            title: "BenefitPay",
+            body: """
+            FAWRI+ Payment - BD 6.0 was credited:
+            From IBAN: BH85BIBB******3876
+            To IBAN: BH79ABCO******1001
+            Reference no: 6378898449-BP1796572004A1MU
+            Credited on: 06/12/2026 18:46
+            """,
+            sourceAppIdentifier: "bh.benefit.benefitpay",
+            receivedDate: eventDate,
+            forceApprove: true
+        )
+        let r1 = await SMSImporter.importCapture(notif, context: context)
+        let tx = try #require(r1.transaction)
+        #expect(tx.category == .internalTransfer)
+
+        // 2. Bank debit SMS arrives next with base reference & balance
+        let debitSMS = await SMSImporter.importText(
+            "BisB: Fawri+ Transfer of BHD 6.000 from A/C ****3876 Ref 6378898449 on 06/12/2026 18:46. Avbl Bal BHD 894.000.",
+            context: context,
+            forceApprove: true,
+            sender: "BisB"
+        )
+        #expect(debitSMS.enrichedExisting)
+        #expect(debitSMS.transaction?.id == tx.id)
+
+        // 3. Receiving bank credit SMS arrives with destination balance
+        let creditSMS = await SMSImporter.importText(
+            "ila: BD 6.000 credited to account ending 1001 Ref 6378898449 on 06/12/2026 18:46. Balance BD 506.000.",
+            context: context,
+            forceApprove: true,
+            sender: "ila"
+        )
+        #expect(creditSMS.enrichedExisting)
+        #expect(creditSMS.transaction?.id == tx.id)
+
+        let allTxs = (try? context.fetch(FetchDescriptor<MoneyTransaction>())) ?? []
+        #expect(allTxs.count == 1)
+        #expect(tx.category == .internalTransfer)
+        #expect(tx.accountID == bisbAcc.id)
+        #expect(tx.toAccountID == ilaAcc.id)
+        #expect(tx.smsBalance == 894.0)
+        #expect(tx.smsToBalance == 506.0)
+        #expect(abs(bisbAcc.balance - 894.0) < 0.01)
+        #expect(abs(ilaAcc.balance - 506.0) < 0.01)
+    }
 }

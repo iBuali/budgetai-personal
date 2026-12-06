@@ -1740,15 +1740,34 @@ enum SMSParser {
     }
 
     static func findMatchingAccount(suffix: String, excludingAccountID: UUID? = nil, in accounts: [Account]) -> Account? {
-        let clean = cleanAccountDigits(suffix)
-        guard !clean.isEmpty else { return nil }
+        let trimmedSuffix = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSuffix.isEmpty else { return nil }
+
+        // If `suffix` is a full or masked IBAN (or any token scoring higher via IBANMatcher), prefer tiered IBAN matching first
+        let ibanScored = accounts.compactMap { acc -> (Account, Int)? in
+            if let excludingAccountID, acc.id == excludingAccountID { return nil }
+            let score = IBANMatcher.matchScore(account: acc, token: trimmedSuffix)
+            return score > 0 ? (acc, score) : nil
+        }
+        if let bestIBAN = ibanScored.max(by: { $0.1 < $1.1 }), bestIBAN.1 >= 80 {
+            return bestIBAN.0
+        }
+
+        let clean = cleanAccountDigits(trimmedSuffix)
+        guard !clean.isEmpty else { return ibanScored.first?.0 }
         let candidates = accounts.filter { acc in
             if let excludingAccountID, acc.id == excludingAccountID { return false }
             return digitsMatch(accountMatch: acc.smsMatch, query: clean)
+                || IBANMatcher.matchScore(account: acc, token: trimmedSuffix) > 0
         }
         guard !candidates.isEmpty else { return nil }
 
-        // 1. Exact digit match
+        // 1. Exact digit or high IBAN match
+        if let best = candidates.max(by: {
+            IBANMatcher.matchScore(account: $0, token: trimmedSuffix) < IBANMatcher.matchScore(account: $1, token: trimmedSuffix)
+        }), IBANMatcher.matchScore(account: best, token: trimmedSuffix) >= 65 {
+            return best
+        }
         if let exact = candidates.first(where: { cleanAccountDigits($0.smsMatch) == clean }) {
             return exact
         }
@@ -1850,7 +1869,8 @@ enum SMSParser {
         let nameLower = acc.name.lowercased()
         let instLower = acc.institution.lowercased()
         let matchLower = acc.smsMatch.lowercased()
-        let combined = "\(nameLower) \(instLower) \(matchLower)"
+        let ibanBank = IBANMatcher.bankName(fromIBAN: acc.iban)?.lowercased() ?? ""
+        let combined = "\(nameLower) \(instLower) \(matchLower) \(ibanBank)"
         for alias in aliases {
             if alias.count <= 4 {
                 let escaped = NSRegularExpression.escapedPattern(for: alias)
@@ -1902,12 +1922,10 @@ enum SMSParser {
         )
 
         // 1. Primary rule: When digits are provided (card number or account suffix from SMS),
-        // MATCHING DIGITS HAS HIGHEST PRIORITY!
-        // Any account where the user configured "Card or account digits in SMS" (`smsMatch`) matching `digits`
-        // is matched first, regardless of whether the account has a bank name or institution set.
+        // MATCHING DIGITS (including Full/Masked IBAN) HAS HIGHEST PRIORITY!
         if let digits, !digits.isEmpty {
             let matchingDigitsAccounts = accounts.filter { acc in
-                acc.kind != .loan && digitsMatch(accountMatch: acc.smsMatch, query: digits)
+                acc.kind != .loan && (digitsMatch(accountMatch: acc.smsMatch, query: digits) || IBANMatcher.matchScore(account: acc, token: digits) > 0)
             }
             if !matchingDigitsAccounts.isEmpty {
                 // a. If an account matches BOTH digits and the bank name/institution, that's top priority
@@ -1924,7 +1942,12 @@ enum SMSParser {
                 if let cardMatch = matchingDigitsAccounts.first(where: { $0.kind == .creditCard }) {
                     return cardMatch
                 }
-                // c. Exact digit match
+                // c. Highest IBAN score or exact digit match
+                if let bestIBAN = matchingDigitsAccounts.max(by: {
+                    IBANMatcher.matchScore(account: $0, token: digits) < IBANMatcher.matchScore(account: $1, token: digits)
+                }), IBANMatcher.matchScore(account: bestIBAN, token: digits) >= 65 {
+                    return bestIBAN
+                }
                 let cleanD = cleanAccountDigits(digits)
                 if let exact = matchingDigitsAccounts.first(where: { accountMatchCandidates($0.smsMatch).contains(cleanD) }) {
                     return exact
@@ -2054,10 +2077,31 @@ enum SMSParser {
         }
 
         var matchedAccounts: [(account: Account, matchLength: Int, matchesBank: Bool)] = []
+        let ibanTokensInScrubbed: [String] = {
+            guard let regex = try? NSRegularExpression(pattern: #"(?i)\b[A-Z]{2}[0-9*xX•#]{2}[A-Z0-9*xX•#\-]{6,30}\b"#) else { return [] }
+            return regex.matches(in: scrubbed, range: NSRange(scrubbed.startIndex..., in: scrubbed))
+                .compactMap { Range($0.range, in: scrubbed).map { String(scrubbed[$0]) } }
+        }()
         for acc in accounts {
-            let candidates = accountMatchCandidates(acc.smsMatch)
-            guard !candidates.isEmpty else { continue }
             let bankMatch = hasBank ? accountMatchesBank(acc, bank: trimmedBank) : false
+            let fullAccIBAN = IBANMatcher.cleanFull(acc.iban)
+            if fullAccIBAN.count >= 12 {
+                if IBANMatcher.cleanFull(scrubbed).contains(fullAccIBAN) {
+                    matchedAccounts.append((acc, 100, bankMatch))
+                    continue
+                }
+                if let bestTokScore = ibanTokensInScrubbed.map({ IBANMatcher.matchScore(account: acc, token: $0) }).max(),
+                   bestTokScore >= 80 {
+                    matchedAccounts.append((acc, bestTokScore, bankMatch))
+                    continue
+                }
+            }
+            var candidates = accountMatchCandidates(acc.smsMatch)
+            if fullAccIBAN.count >= 4 {
+                let tail4 = String(fullAccIBAN.suffix(4))
+                if !candidates.contains(tail4) { candidates.append(tail4) }
+            }
+            guard !candidates.isEmpty else { continue }
 
             for m in candidates where m.count >= 3 {
                 // 1. Full account / card number (8+ digits) appearing verbatim in SMS text

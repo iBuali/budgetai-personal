@@ -278,6 +278,8 @@ final class Account {
     var emoji: String = ""
     /// Last digits of the card/account as they appear in bank SMS, used to route imports.
     var smsMatch: String = ""
+    /// Full or masked IBAN stored on the account (e.g. BH85BIBB00100001233876) for accurate full/masked/suffix IBAN recognition.
+    var iban: String = ""
     /// Whether this account's balance is included in Net Worth calculations.
     var includeInNetWorth: Bool = true
     /// Whether to notify the user before the payment due date (Visa card or Loan) so they can pay on time.

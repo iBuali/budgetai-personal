@@ -336,6 +336,7 @@ struct AccountEditor: View {
     @State private var loanAutoDeductAccountID: UUID? = nil
     @State private var emoji = ""
     @State private var smsMatch = ""
+    @State private var iban = ""
     @State private var includeInNetWorth = true
     @State private var isTimeMachineMain = false
     @State private var paymentDueReminder = false
@@ -466,6 +467,22 @@ struct AccountEditor: View {
                         Text("Counts toward your assets, net worth, and Spendable balance in Safe to Spend.")
                     }
                 }
+                if kind == .bank {
+                    Section {
+                        TextField("Full IBAN, e.g. BH85BIBB00100001233876", text: $iban)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .onChange(of: iban) { _, v in
+                                let normalized = SMSParser.normalizeText(v).uppercased()
+                                let filtered = String(normalized.filter { $0.isLetter || $0.isNumber }.prefix(34))
+                                if filtered != v { iban = filtered }
+                            }
+                    } header: {
+                        Text("Full IBAN")
+                    } footer: {
+                        Text("Optional. Adding your full IBAN lets FALAK accurately match full, masked (e.g. BH85BIBB******3876), and last-digit IBANs in bank SMS and app notifications.")
+                    }
+                }
                 if kind == .bank || kind == .creditCard || kind == .cash {
                     Section {
                         TextField(kind == .creditCard ? "Card number or last digits, e.g. 4821" : "Account or card digits, e.g. 3876 or 3876, 4821", text: $smsMatch)
@@ -558,6 +575,7 @@ struct AccountEditor: View {
                 institution = account.institution
                 emoji = account.emoji
                 smsMatch = account.smsMatch
+                iban = account.iban
                 includeInNetWorth = account.includeInNetWorth
                 let selectedIDs = AppSettings.parseTimeMachineAccountIDs(timeMachineAccountIDsRaw)
                 if !selectedIDs.isEmpty {
@@ -600,10 +618,12 @@ struct AccountEditor: View {
             account.balance = balance
             account.emoji = emoji
             account.smsMatch = smsMatch
+            account.iban = kind == .bank ? iban.trimmingCharacters(in: .whitespacesAndNewlines) : ""
             account.includeInNetWorth = includeInNetWorth
         } else {
             let new = Account(name: name.trimmingCharacters(in: .whitespaces), kind: kind, institution: institution, balance: balance, emoji: emoji, includeInNetWorth: includeInNetWorth)
             new.smsMatch = smsMatch
+            new.iban = kind == .bank ? iban.trimmingCharacters(in: .whitespacesAndNewlines) : ""
             context.insert(new)
             target = new
         }
@@ -630,16 +650,23 @@ struct AccountEditor: View {
         timeMachineAccountIDsRaw = AppSettings.encodeTimeMachineAccountIDs(tmIDs)
         timeMachineMainAccountIDRaw = tmIDs.first?.uuidString ?? ""
         let trimmedMatch = target.smsMatch.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedMatch.isEmpty {
+        let trimmedIBAN = target.iban.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedMatch.isEmpty || !trimmedIBAN.isEmpty {
             let txs = (try? context.fetch(FetchDescriptor<MoneyTransaction>())) ?? []
             for tx in txs where tx.source.isBankAlert && tx.accountID == nil && tx.toAccountID != target.id {
                 let raw = tx.rawText ?? ""
                 guard !raw.contains("\n\n---\n\n") else { continue }
                 let reparsedSuffix = raw.isEmpty ? nil : SMSParser.extractSuffixes(in: raw).accountSuffix
                 let candidateSuffix = reparsedSuffix ?? tx.smsAccountSuffix
-                let matchedBySuffix = candidateSuffix.map { SMSParser.digitsMatch(accountMatch: trimmedMatch, query: $0) } ?? false
+                let matchedBySuffix = candidateSuffix.map {
+                    (!trimmedMatch.isEmpty && SMSParser.digitsMatch(accountMatch: trimmedMatch, query: $0))
+                        || (!trimmedIBAN.isEmpty && IBANMatcher.matchScore(account: target, token: $0) > 0)
+                } ?? false
+                let matchedByIBANToken = [tx.senderAccountOrIBAN, tx.recipientAccountOrIBAN]
+                    .compactMap { $0 }
+                    .contains(where: { IBANMatcher.matchScore(account: target, token: $0) >= 65 })
                 let matchedInText = !raw.isEmpty && SMSParser.findAccountInSMSText(raw, detectedBank: tx.smsBank, in: context)?.id == target.id
-                if matchedBySuffix || matchedInText {
+                if matchedBySuffix || matchedByIBANToken || matchedInText {
                     if let reparsedSuffix, !reparsedSuffix.isEmpty {
                         tx.smsAccountSuffix = reparsedSuffix
                     }

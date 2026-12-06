@@ -44,6 +44,7 @@ struct BackupAccountRecord: Codable, Hashable, Sendable {
     var emoji: String
     var includeInNetWorth: Bool
     var smsMatch: String
+    var iban: String? = nil
     var paymentDueDate: Date
     var creditLimit: Double?
     var loanTotalAmount: Double?
@@ -501,6 +502,7 @@ final class ICloudBackupService {
                     emoji: $0.emoji,
                     includeInNetWorth: $0.includeInNetWorth,
                     smsMatch: $0.smsMatch,
+                    iban: $0.iban,
                     paymentDueDate: $0.paymentDueDate,
                     creditLimit: $0.creditLimit,
                     loanTotalAmount: $0.loanTotalAmount,
@@ -811,6 +813,10 @@ final class ICloudBackupService {
                     if mode == .replace {
                         existing.balance = accRec.balance
                     }
+                    if existing.iban.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let restoredIBAN = accRec.iban, !restoredIBAN.isEmpty {
+                        existing.iban = restoredIBAN
+                    }
                 } else {
                     let acc = Account(
                         name: accRec.name,
@@ -822,6 +828,7 @@ final class ICloudBackupService {
                     )
                     acc.id = accRec.id
                     acc.smsMatch = accRec.smsMatch
+                    acc.iban = accRec.iban ?? ""
                     acc.paymentDueDate = accRec.paymentDueDate
                     acc.creditLimit = accRec.creditLimit ?? 0
                     acc.loanTotalAmount = accRec.loanTotalAmount ?? 0
