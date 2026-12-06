@@ -532,7 +532,10 @@ enum SMSImporter {
         }
 
         // Fetch the SMS sender ID / bank phone number from the message first if Shortcuts did not pass it
-        let effectiveSender = SMSParser.extractSenderOrPhone(in: trimmed, explicitSender: sender)
+        // (For bank notifications, avoid treating merchant `Tel:` numbers in the body as bank SMS sender IDs.)
+        let effectiveSender = source == .bankNotification
+            ? sender?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : SMSParser.extractSenderOrPhone(in: trimmed, explicitSender: sender)
 
         // 1. Deterministic, bank-specific parsing rules first
         let deterministic = SMSParser.parse(trimmed, sender: effectiveSender, context: context)
@@ -570,11 +573,10 @@ enum SMSImporter {
         let cleanManualBank = manualBank?.trimmingCharacters(in: .whitespacesAndNewlines)
         var resolvedSMSBank = (cleanManualBank?.isEmpty == false ? cleanManualBank : nil)
             ?? p.detectedBank
-        let resolvedSender = effectiveSender ?? p.sender
+        let resolvedSender = effectiveSender ?? (source == .sms ? p.sender : nil)
         let allAccounts = (try? context.fetch(FetchDescriptor<Account>(sortBy: [SortDescriptor(\.createdAt)]))) ?? []
+        let accountsByID = Dictionary(uniqueKeysWithValues: allAccounts.map { ($0.id, $0) })
 
-        // Determine account involved in the transaction (supports multiple accounts e.g. 17515151 -> BisB, 17123456 -> ila).
-        // Never use `recipientSuffix` as `matchingDigits` because `recipientSuffix` is always the external counterparty's IBAN/account!
         let preCaptureInput = captureInput ?? TransactionCaptureInput(
             source: source,
             body: trimmed,
@@ -583,28 +585,81 @@ enum SMSImporter {
             manualBank: resolvedSMSBank,
             accountID: accountID
         )
-        let extracted = BankNotificationExtractor.extract(from: preCaptureInput, parsed: p)
-        let isIncomingDirection = p.transactionType.isIncomeDirection || p.isIncome
-        let fromIBANAccount = IBANMatcher.bestMatchingAccount(forToken: extracted.senderAccountOrIBAN, in: allAccounts)
-        let toIBANAccount = IBANMatcher.bestMatchingAccount(
-            forToken: extracted.recipientAccountOrIBAN,
-            in: allAccounts,
-            excluding: fromIBANAccount?.id
+        let extracted = BankNotificationExtractor.extract(
+            from: preCaptureInput,
+            parsed: p,
+            accounts: allAccounts,
+            preferredBank: resolvedSMSBank
         )
-        let isDualOwnIBANNotification = source == .bankNotification
-            && p.category != .visaTransfer
-            && fromIBANAccount != nil
-            && toIBANAccount != nil
-            && fromIBANAccount?.id != toIBANAccount?.id
-        let preferredIBANToken = isIncomingDirection ? extracted.recipientAccountOrIBAN : extracted.senderAccountOrIBAN
-        let preferredIBANAccount = isDualOwnIBANNotification ? fromIBANAccount : (isIncomingDirection ? toIBANAccount : fromIBANAccount)
+
+        // Apply account-driven direction for bank notifications (never overriding SMSParser when source == .sms)
+        var fromIBANAccount: Account? = nil
+        var toIBANAccount: Account? = nil
+        var isDualOwnIBANNotification = false
+        var preferredIBANAccount: Account? = nil
+
+        if source == .bankNotification {
+            switch extracted.notificationDirection {
+            case .internalTransfer(let fID, let tID):
+                fromIBANAccount = accountsByID[fID]
+                toIBANAccount = accountsByID[tID]
+                if p.category != .visaTransfer, fromIBANAccount != nil, toIBANAccount != nil, fID != tID {
+                    isDualOwnIBANNotification = true
+                    preferredIBANAccount = fromIBANAccount
+                }
+            case .outgoing(let fID):
+                fromIBANAccount = fID.flatMap { accountsByID[$0] }
+                preferredIBANAccount = fromIBANAccount
+                if !p.matchedUserRule {
+                    p.isIncome = false
+                    if p.transactionType != .expense && p.transactionType != .fee && p.category != .visaTransfer {
+                        p.transactionType = .transferOut
+                        if p.category == .other || p.category == .transferIn || p.category == .income {
+                            p.category = .transfers
+                        }
+                    }
+                    p.confidence = .high
+                }
+            case .incoming(let tID):
+                toIBANAccount = tID.flatMap { accountsByID[$0] }
+                preferredIBANAccount = toIBANAccount
+                if !p.matchedUserRule {
+                    p.isIncome = true
+                    if p.transactionType != .income && p.transactionType != .refund {
+                        p.transactionType = .transferIn
+                        if p.category == .other || p.category == .transfers {
+                            p.category = .transferIn
+                        }
+                    }
+                    p.confidence = .high
+                }
+            case .refund(let rID):
+                preferredIBANAccount = rID.flatMap { accountsByID[$0] }
+                if !p.matchedUserRule {
+                    p.isIncome = true
+                    p.transactionType = .refund
+                }
+            case .unknown:
+                break
+            }
+        }
+
+        let isIncomingDirection = p.transactionType.isIncomeDirection || p.isIncome
+        let preferredIBANToken = isDualOwnIBANNotification
+            ? extracted.senderAccountOrIBAN
+            : (isIncomingDirection ? extracted.recipientAccountOrIBAN : extracted.senderAccountOrIBAN)
 
         if isDualOwnIBANNotification, let fromAcc = fromIBANAccount, let toAcc = toIBANAccount {
-            let debitBank = IBANMatcher.bankName(fromIBAN: extracted.senderAccountOrIBAN) ?? SMSParser.bankName(forAccount: fromAcc)
-            let creditBank = IBANMatcher.bankName(fromIBAN: extracted.recipientAccountOrIBAN) ?? SMSParser.bankName(forAccount: toAcc)
+            let debitBank = extracted.senderBankName ?? SMSParser.bankName(forAccount: fromAcc)
+            let creditBank = extracted.recipientBankName ?? SMSParser.bankName(forAccount: toAcc)
             if let combined = SMSParser.formatCombinedBanks(debitBank: debitBank, creditBank: creditBank) {
                 resolvedSMSBank = combined
             }
+        } else if source == .bankNotification,
+                  preferredIBANAccount != nil,
+                  (cleanManualBank == nil || cleanManualBank?.isEmpty == true || IBANMatcher.isPaymentRailBank(cleanManualBank)),
+                  let ibanBank = IBANMatcher.bankName(fromIBAN: preferredIBANToken) ?? preferredIBANAccount.flatMap({ SMSParser.bankName(forAccount: $0) }) {
+            resolvedSMSBank = ibanBank
         } else if (resolvedSMSBank == nil || IBANMatcher.isPaymentRailBank(resolvedSMSBank)),
                   let ibanBank = IBANMatcher.bankName(fromIBAN: preferredIBANToken) ?? preferredIBANAccount.flatMap({ SMSParser.bankName(forAccount: $0) }) {
             resolvedSMSBank = ibanBank
@@ -612,17 +667,36 @@ enum SMSImporter {
 
         let matchingDigits: String? = (source == .bankNotification ? (extracted.ownAccountSuffix ?? p.accountSuffix) : p.accountSuffix) ?? p.cardDigits
 
+        // For notifications, check if multiple configured accounts ambiguously share bare trailing digits
+        let isAmbiguousNotificationDigits: Bool = {
+            guard source == .bankNotification, preferredIBANAccount == nil, let d = matchingDigits, !d.isEmpty else {
+                return false
+            }
+            if IBANMatcher.bankCode(fromIBAN: preferredIBANToken) != nil {
+                return true
+            }
+            let matchingCount = allAccounts.filter { acc in
+                acc.kind != .loan && (SMSParser.digitsMatch(accountMatch: acc.smsMatch, query: d) || IBANMatcher.matchScore(account: acc, token: d) > 0)
+            }.count
+            if matchingCount > 1 {
+                return IBANMatcher.bestMatchingAccount(forToken: d, in: allAccounts, preferredBank: resolvedSMSBank) == nil
+            }
+            return false
+        }()
+
         // Highest-priority check: did the SMS/notification match an account's Full IBAN or `smsMatch` digits?
-        let hasExplicitUnmatchedBankIBAN = source == .bankNotification
-            && preferredIBANAccount == nil
-            && IBANMatcher.bankCode(fromIBAN: preferredIBANToken) != nil
         let explicitDigitMatchedAccount: Account? = {
             if let preferredIBANAccount {
                 return preferredIBANAccount
             }
-            if !hasExplicitUnmatchedBankIBAN,
-               let d = matchingDigits,
-               let acc = SMSParser.findMatchingAccount(suffix: d, in: allAccounts) {
+            if source == .bankNotification {
+                guard !isAmbiguousNotificationDigits else { return nil }
+                if let d = matchingDigits {
+                    return IBANMatcher.bestMatchingAccount(forToken: d, in: allAccounts, preferredBank: resolvedSMSBank)
+                }
+                return nil
+            }
+            if let d = matchingDigits, let acc = SMSParser.findMatchingAccount(suffix: d, in: allAccounts) {
                 return acc
             }
             if let acc = SMSParser.findAccountInSMSText(trimmed, detectedBank: resolvedSMSBank, in: allAccounts) {
@@ -640,6 +714,9 @@ enum SMSImporter {
 
         // If digits weren't extracted by regex, check if the raw SMS text contains any account's configured smsMatch
         let directAccountFromSMS: Account? = explicitDigitMatchedAccount ?? {
+            if source == .bankNotification && isAmbiguousNotificationDigits {
+                return nil
+            }
             if let d = matchingDigits, let acc = SMSParser.findMatchingAccount(forBank: resolvedSMSBank, senderOrPhone: resolvedSender, digits: d, rawText: trimmed, in: context) {
                 return acc
             }
@@ -674,7 +751,9 @@ enum SMSImporter {
             ?? explicitDigitMatchedAccount?.id
             ?? savedRuleAccount
             ?? directAccountFromSMS?.id
-            ?? SMSParser.findMatchingAccount(forBank: resolvedSMSBank, senderOrPhone: resolvedSender, digits: matchingDigits, rawText: trimmed, in: context)?.id
+            ?? ((source == .bankNotification && (isAmbiguousNotificationDigits || IBANMatcher.isPaymentRailBank(resolvedSMSBank)))
+                ? nil
+                : SMSParser.findMatchingAccount(forBank: resolvedSMSBank, senderOrPhone: resolvedSender, digits: matchingDigits, rawText: trimmed, in: context)?.id)
 
         // Visa / credit card payments come out of a bank account and pay down the card.
         let isCardPayment = p.category == .visaTransfer
@@ -759,10 +838,10 @@ enum SMSImporter {
             extracted: extracted,
             bank: resolvedSMSBank,
             accountID: target,
+            toAccountID: p.toAccountID,
             date: resolvedDate,
             in: crossCandidates
         ) {
-            let accountsByID = Dictionary(uniqueKeysWithValues: allAccounts.map { ($0.id, $0) })
             let shouldUpgradeToInternal: (fromID: UUID, toID: UUID)? = {
                 if matchedExisting.category == .internalTransfer || matchedExisting.smsTransactionType == .internalTransfer {
                     return nil
@@ -785,6 +864,11 @@ enum SMSImporter {
                let fromAcc = accountsByID[upgrade.fromID],
                let toAcc = accountsByID[upgrade.toID] {
                 Ledger.edit(matchedExisting, context: context) { tx in
+                    // If the existing single-leg record held the destination account's SMS balance, move it to `smsToBalance`
+                    if tx.accountID == upgrade.toID, let prevBal = tx.smsBalance, tx.smsToBalance == nil {
+                        tx.smsToBalance = prevBal
+                        tx.smsBalance = nil
+                    }
                     tx.smsTransactionType = .internalTransfer
                     tx.category = .internalTransfer
                     tx.isIncome = false
@@ -794,23 +878,17 @@ enum SMSImporter {
                     tx.smsConfidence = .high
                     tx.isPossibleDuplicate = false
                     tx.smsClassificationReason = "Merged debit & credit legs into Internal Transfer (\(fromAcc.name) → \(toAcc.name))"
-                    let debitBank = IBANMatcher.bankName(fromIBAN: extracted.senderAccountOrIBAN) ?? SMSParser.bankName(forAccount: fromAcc)
-                    let creditBank = IBANMatcher.bankName(fromIBAN: extracted.recipientAccountOrIBAN) ?? SMSParser.bankName(forAccount: toAcc)
+                    let debitBank = extracted.senderBankName ?? SMSParser.bankName(forAccount: fromAcc)
+                    let creditBank = extracted.recipientBankName ?? SMSParser.bankName(forAccount: toAcc)
                     if let combined = SMSParser.formatCombinedBanks(debitBank: debitBank, creditBank: creditBank) {
                         tx.smsBank = combined
                     }
-                    if tx.smsBalance == nil, !isIncomingDirection, let bal = p.balance {
-                        tx.smsBalance = bal
-                    }
-                    if tx.smsToBalance == nil, isIncomingDirection, let bal = p.balance {
-                        tx.smsToBalance = bal
-                    }
-                    if let ref = extracted.referenceNumber ?? p.referenceNumber, !ref.isEmpty {
-                        if let curRef = tx.smsReference, !curRef.isEmpty,
-                           ref.count > curRef.count && ref.localizedCaseInsensitiveContains(curRef) {
-                            tx.smsReference = ref
-                        } else if tx.smsReference?.isEmpty ?? true {
-                            tx.smsReference = ref
+                    if let bal = p.balance {
+                        let isDest = (target != nil && target == upgrade.toID) || isIncomingDirection
+                        if isDest && tx.smsToBalance == nil {
+                            tx.smsToBalance = bal
+                        } else if !isDest && tx.smsBalance == nil {
+                            tx.smsBalance = bal
                         }
                     }
                     _ = TransactionEnrichmentEngine.enrich(
@@ -822,21 +900,51 @@ enum SMSImporter {
                         resolvedAccountID: upgrade.fromID
                     )
                 }
+            } else if source == .sms && matchedExisting.source == .bankNotification
+                        && matchedExisting.category != .internalTransfer
+                        && matchedExisting.smsTransactionType != .internalTransfer {
+                // Notification arrived first, now the authoritative SMS arrived:
+                // adopt SMS amount, date, direction, and SMS classification while preserving enriched notification details.
+                Ledger.edit(matchedExisting, context: context) { tx in
+                    tx.source = .sms
+                    tx.amount = p.amount
+                    if let smsDate = p.date { tx.date = smsDate }
+                    tx.isIncome = p.isIncome
+                    tx.category = p.category
+                    if let sub = p.subcategory { tx.subcategory = sub }
+                    tx.smsTransactionType = p.transactionType
+                    tx.smsConfidence = p.confidence
+                    tx.smsClassificationReason = p.classificationReason
+                    if let t = target { tx.accountID = t }
+                    if let bal = p.balance { tx.smsBalance = bal }
+                    _ = TransactionEnrichmentEngine.enrich(
+                        existing: tx,
+                        input: activeCaptureInput,
+                        parsed: p,
+                        extracted: extracted,
+                        resolvedBank: resolvedSMSBank,
+                        resolvedAccountID: target
+                    )
+                }
             } else {
-                // Standard enrichment, also syncing credit/debit balance for already-internal transfers
+                // SMS arrived first (preserve SMS classification, amount, date, direction!) OR enriching an existing internal transfer
                 if matchedExisting.category == .internalTransfer || matchedExisting.smsTransactionType == .internalTransfer,
                    let bal = p.balance {
-                    let isDestLeg = (target != nil && target == matchedExisting.toAccountID) || isIncomingDirection
+                    let isDestLeg: Bool = {
+                        if let t = target, t == matchedExisting.toAccountID { return true }
+                        if let t = target, t == matchedExisting.accountID { return false }
+                        if let b = resolvedSMSBank, !IBANMatcher.isPaymentRailBank(b),
+                           let toID = matchedExisting.toAccountID, let toAcc = accountsByID[toID],
+                           SMSParser.accountMatchesBank(toAcc, bank: b) {
+                            return true
+                        }
+                        return isIncomingDirection
+                    }()
                     if isDestLeg && matchedExisting.smsToBalance == nil {
                         matchedExisting.smsToBalance = bal
                     } else if !isDestLeg && matchedExisting.smsBalance == nil {
                         matchedExisting.smsBalance = bal
                     }
-                }
-                if let ref = extracted.referenceNumber ?? p.referenceNumber, !ref.isEmpty,
-                   let curRef = matchedExisting.smsReference, !curRef.isEmpty,
-                   ref.count > curRef.count && ref.localizedCaseInsensitiveContains(curRef) {
-                    matchedExisting.smsReference = ref
                 }
                 _ = TransactionEnrichmentEngine.enrich(
                     existing: matchedExisting,
@@ -1037,8 +1145,13 @@ enum SMSImporter {
             }
             if source == .bankNotification {
                 let preferred = extracted.merchantName ?? extracted.recipientName ?? extracted.senderName
-                if TransactionEnrichmentEngine.isGenericMerchant(p.merchant), let preferred, !TransactionEnrichmentEngine.isGenericMerchant(preferred) {
-                    return preferred
+                if TransactionEnrichmentEngine.isGenericMerchant(p.merchant) {
+                    if let preferred, !TransactionEnrichmentEngine.isGenericMerchant(preferred) {
+                        return preferred
+                    }
+                    if !p.isIncome, let rSuf = resolvedCptySuffix, !rSuf.isEmpty {
+                        return "IBAN ending \(rSuf)"
+                    }
                 }
                 if let preferred, !TransactionEnrichmentEngine.isGenericMerchant(preferred),
                    p.merchant.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(resolvedSMSBank ?? "") == .orderedSame {
@@ -1074,9 +1187,13 @@ enum SMSImporter {
         tx.smsBalanceIsCardLimit = p.balanceIsCardLimit || isCardPayment
         tx.counterpartySenderName = extracted.senderName
         tx.counterpartyRecipientName = extracted.recipientName
+        tx.counterpartyPhone = extracted.counterpartyPhone
         tx.senderAccountOrIBAN = extracted.senderAccountOrIBAN
         tx.recipientAccountOrIBAN = extracted.recipientAccountOrIBAN
+        tx.senderBankName = extracted.senderBankName
+        tx.recipientBankName = extracted.recipientBankName
         if source == .bankNotification {
+            tx.notificationReference = resolvedReference
             tx.notificationTitle = activeCaptureInput.title
             tx.notificationBody = activeCaptureInput.body
             tx.notificationAppID = activeCaptureInput.sourceAppIdentifier
@@ -2026,7 +2143,10 @@ enum SMSImporter {
 
             // Repair already-merged 2-SMS internal transfers strictly per leg so counterparty/credit suffixes
             // are never re-parsed across combined rawText and applied to the wrong account.
-            if legs.count >= 2 && (tx.smsTransactionType == .internalTransfer || tx.category == .internalTransfer) {
+            let hasNotificationEnrichment = tx.source == .bankNotification
+                || tx.notificationBody != nil
+                || !(tx.notificationReference?.isEmpty ?? true)
+            if legs.count == 2 && !hasNotificationEnrichment && (tx.smsTransactionType == .internalTransfer || tx.category == .internalTransfer) {
                 let idsWereDistinct = tx.accountID != tx.toAccountID
                 let leg1Input = TransferLegInput(
                     rawText: legs[0],

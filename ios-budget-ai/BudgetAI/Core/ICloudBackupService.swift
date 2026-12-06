@@ -87,6 +87,10 @@ struct BackupTransactionRecord: Codable, Hashable, Sendable {
     var counterpartyRecipientName: String?
     var senderAccountOrIBAN: String?
     var recipientAccountOrIBAN: String?
+    var counterpartyPhone: String?
+    var senderBankName: String?
+    var recipientBankName: String?
+    var notificationReference: String?
     var notificationTitle: String?
     var notificationBody: String?
     var notificationAppID: String?
@@ -547,6 +551,10 @@ final class ICloudBackupService {
                     counterpartyRecipientName: $0.counterpartyRecipientName,
                     senderAccountOrIBAN: $0.senderAccountOrIBAN,
                     recipientAccountOrIBAN: $0.recipientAccountOrIBAN,
+                    counterpartyPhone: $0.counterpartyPhone,
+                    senderBankName: $0.senderBankName,
+                    recipientBankName: $0.recipientBankName,
+                    notificationReference: $0.notificationReference,
                     notificationTitle: $0.notificationTitle,
                     notificationBody: $0.notificationBody,
                     notificationAppID: $0.notificationAppID,
@@ -886,6 +894,10 @@ final class ICloudBackupService {
                 tx.counterpartyRecipientName = txRec.counterpartyRecipientName
                 tx.senderAccountOrIBAN = txRec.senderAccountOrIBAN
                 tx.recipientAccountOrIBAN = txRec.recipientAccountOrIBAN
+                tx.counterpartyPhone = txRec.counterpartyPhone
+                tx.senderBankName = txRec.senderBankName
+                tx.recipientBankName = txRec.recipientBankName
+                tx.notificationReference = txRec.notificationReference
                 tx.notificationTitle = txRec.notificationTitle
                 tx.notificationBody = txRec.notificationBody
                 tx.notificationAppID = txRec.notificationAppID

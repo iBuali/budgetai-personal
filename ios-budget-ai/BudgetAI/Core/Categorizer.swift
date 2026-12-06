@@ -1615,7 +1615,6 @@ enum SMSParser {
             "\\bfrom\\s+(?!your\\b)(?:iban|a/c|acct|acc|ac|account)\\b.*\\bcredited\\s+to\\b",
             "\\byour\\s+(?:a/c|acct|acc|ac|account|iban)\\b.*\\b(?:has\\s+been\\s+)?credited\\b",
             "\\bcredited\\s+to\\s+(?:your\\s+)?(?:[a-z]{3}\\s+)?(?:a/c|acct|acc|ac|account|iban)\\b(?!\\s+ending)",
-            "\\b(?:fawri\\+?|transfer|payment)\\b.*\\b(?:has\\s+been|was)\\s+credited\\b(?!\\s+to\\s+iban\\s+ending)",
             "\\b(?:inward|incoming)\\s+(?:fawri\\+?|transfer|remittance|payment)\\b",
             "حوالة واردة", "تحويل وارد", "حوالة فوري\\+? واردة", "تم إيداع حوالة", "تم ايداع حوالة", "تم استلام حوالة", "تم استلام تحويل"
         ]

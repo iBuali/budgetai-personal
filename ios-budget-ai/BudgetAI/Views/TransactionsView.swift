@@ -1043,21 +1043,26 @@ struct TransactionDetailView: View {
     }
 
     private var resolvedTransferParties: (senderSuffix: String?, recipientSuffix: String?, isIncoming: Bool) {
+        let actualIncoming = tx.isIncome || tx.isTransferIn
         if let raw = tx.rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             let parts = raw.components(separatedBy: "\n\n---\n\n")
             if parts.count >= 2, let firstRaw = parts.first {
                 let firstParties = SMSParser.extractTransferParties(in: firstRaw)
                 let lastParties = SMSParser.extractTransferParties(in: parts.last ?? firstRaw)
                 return (
-                    senderSuffix: firstParties.senderSuffix ?? tx.smsAccountSuffix,
-                    recipientSuffix: lastParties.recipientSuffix ?? tx.smsRecipientSuffix ?? firstParties.recipientSuffix,
-                    isIncoming: tx.isIncome || tx.isTransferIn
+                    senderSuffix: BankNotificationExtractor.suffixDigits(of: tx.senderAccountOrIBAN) ?? firstParties.senderSuffix ?? tx.smsAccountSuffix,
+                    recipientSuffix: BankNotificationExtractor.suffixDigits(of: tx.recipientAccountOrIBAN) ?? lastParties.recipientSuffix ?? tx.smsRecipientSuffix ?? firstParties.recipientSuffix,
+                    isIncoming: actualIncoming
                 )
             }
-            return SMSParser.extractTransferParties(in: raw)
+            let single = SMSParser.extractTransferParties(in: raw)
+            return (
+                senderSuffix: BankNotificationExtractor.suffixDigits(of: tx.senderAccountOrIBAN) ?? single.senderSuffix ?? (actualIncoming ? tx.smsRecipientSuffix : tx.smsAccountSuffix),
+                recipientSuffix: BankNotificationExtractor.suffixDigits(of: tx.recipientAccountOrIBAN) ?? single.recipientSuffix ?? (actualIncoming ? tx.smsAccountSuffix : tx.smsRecipientSuffix),
+                isIncoming: actualIncoming
+            )
         }
-        let incoming = tx.isIncome || tx.isTransferIn
-        if incoming {
+        if actualIncoming {
             return (tx.smsRecipientSuffix, tx.smsAccountSuffix, true)
         }
         return (tx.smsAccountSuffix, tx.smsRecipientSuffix, false)
@@ -1065,34 +1070,41 @@ struct TransactionDetailView: View {
 
     private var senderDisplayText: String {
         let parties = resolvedTransferParties
+        let fullOrMasked = tx.senderAccountOrIBAN?.trimmingCharacters(in: .whitespacesAndNewlines)
         let suffix = parties.senderSuffix
+        let tokenDisplay: String? = {
+            if let f = fullOrMasked, !f.isEmpty { return f }
+            if let s = suffix, !s.isEmpty { return "••\(s)" }
+            return nil
+        }()
         if isAccountTransfer, let account {
-            if let suffix, !suffix.isEmpty {
-                return "\(account.name) · ••\(suffix)"
-            }
+            if let tokenDisplay { return "\(account.name) · \(tokenDisplay)" }
             return account.name
         }
         if parties.isIncoming {
-            if let suffix, !suffix.isEmpty {
-                return "••\(suffix)"
+            let senderLabel = tx.counterpartySenderName ?? tx.senderBankName
+            if let senderLabel, !senderLabel.isEmpty, let tokenDisplay {
+                return "\(senderLabel) · \(tokenDisplay)"
             }
-            return "—"
+            if let tokenDisplay { return tokenDisplay }
+            return senderLabel ?? "—"
         }
         if let account {
-            if let suffix, !suffix.isEmpty {
-                return "\(account.name) · ••\(suffix)"
-            }
+            if let tokenDisplay { return "\(account.name) · \(tokenDisplay)" }
             return account.name
         }
-        if let suffix, !suffix.isEmpty {
-            return "••\(suffix)"
-        }
-        return "—"
+        return tokenDisplay ?? "—"
     }
 
     private var recipientDisplayText: String {
         let parties = resolvedTransferParties
+        let fullOrMasked = tx.recipientAccountOrIBAN?.trimmingCharacters(in: .whitespacesAndNewlines)
         let suffix = parties.recipientSuffix
+        let tokenDisplay: String? = {
+            if let f = fullOrMasked, !f.isEmpty { return f }
+            if let s = suffix, !s.isEmpty { return "••\(s)" }
+            return nil
+        }()
         let isTwoSMSInternalTransfer = rawSMSMessages.count > 1 && (tx.category == .internalTransfer || tx.effectiveTransactionType == .internalTransfer)
         let matchedDest: Account? = {
             if let toAccount { return toAccount }
@@ -1102,16 +1114,19 @@ struct TransactionDetailView: View {
             }
             return nil
         }()
-        if let suffix, !suffix.isEmpty {
+        if let tokenDisplay {
             if isTwoSMSInternalTransfer && toAccount == nil {
-                return "••\(suffix)"
+                return tokenDisplay
             }
             if let matchedDest {
-                return "\(matchedDest.name) · ••\(suffix)"
+                return "\(matchedDest.name) · \(tokenDisplay)"
             }
-            return "••\(suffix)"
+            if !parties.isIncoming, let recipName = tx.counterpartyRecipientName ?? tx.recipientBankName, !recipName.isEmpty {
+                return "\(recipName) · \(tokenDisplay)"
+            }
+            return tokenDisplay
         }
-        return matchedDest?.name ?? "—"
+        return matchedDest?.name ?? tx.counterpartyRecipientName ?? "—"
     }
 
     private var rawSMSMessages: [String] {
@@ -2159,6 +2174,15 @@ struct TransactionDetailView: View {
                     .foregroundStyle(Theme.ink)
             }
 
+            if let notifRef = tx.notificationReference, !notifRef.isEmpty, notifRef != tx.smsReference {
+                LabeledContent("Notification Ref") {
+                    Text(notifRef)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(Theme.secondaryInk)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+
             LabeledContent("Sender IBAN / Account") {
                 Text(senderDisplayText)
                     .font(.subheadline.monospacedDigit())
@@ -2169,6 +2193,14 @@ struct TransactionDetailView: View {
                 Text(recipientDisplayText)
                     .font(.subheadline.monospacedDigit())
                     .foregroundStyle(Theme.ink)
+            }
+
+            if let phone = tx.counterpartyPhone, !phone.isEmpty {
+                LabeledContent("Merchant / Contact Tel") {
+                    Text(phone)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(Theme.ink)
+                }
             }
 
             LabeledContent("Previous balance") {

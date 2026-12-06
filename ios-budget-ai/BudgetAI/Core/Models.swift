@@ -648,6 +648,14 @@ final class MoneyTransaction {
     var senderAccountOrIBAN: String? = nil
     /// Full or masked recipient account number / IBAN extracted from SMS or bank notification.
     var recipientAccountOrIBAN: String? = nil
+    /// Merchant or counterparty contact phone number extracted from bank notification (e.g. "+97335172088").
+    var counterpartyPhone: String? = nil
+    /// Sender bank name resolved from sender IBAN or notification metadata.
+    var senderBankName: String? = nil
+    /// Recipient bank name resolved from recipient IBAN or notification metadata.
+    var recipientBankName: String? = nil
+    /// Reference number(s) captured from bank app notifications (kept alongside `smsReference` so neither is lost).
+    var notificationReference: String? = nil
     /// Original title from an iOS Shortcuts bank notification automation, if any.
     var notificationTitle: String? = nil
     /// Original body from an iOS Shortcuts bank notification automation, if any.
