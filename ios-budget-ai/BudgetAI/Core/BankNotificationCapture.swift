@@ -325,7 +325,7 @@ enum BankNotificationExtractor {
                     #"(?:من\s+الحساب|من|المرسل)\s*[:\-]?\s*([^\n,;•|]+)"#
                 ]
             )
-        } else if parsed.transactionType == .transferOut {
+        } else if !isIncomeDirection {
             out.recipientName = extractNamedParty(
                 in: [bodyClean, titleClean],
                 patterns: [

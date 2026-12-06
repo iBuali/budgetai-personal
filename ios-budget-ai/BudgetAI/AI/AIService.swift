@@ -613,11 +613,16 @@ enum SMSImporter {
         let matchingDigits: String? = (source == .bankNotification ? (extracted.ownAccountSuffix ?? p.accountSuffix) : p.accountSuffix) ?? p.cardDigits
 
         // Highest-priority check: did the SMS/notification match an account's Full IBAN or `smsMatch` digits?
+        let hasExplicitUnmatchedBankIBAN = source == .bankNotification
+            && preferredIBANAccount == nil
+            && IBANMatcher.bankCode(fromIBAN: preferredIBANToken) != nil
         let explicitDigitMatchedAccount: Account? = {
             if let preferredIBANAccount {
                 return preferredIBANAccount
             }
-            if let d = matchingDigits, let acc = SMSParser.findMatchingAccount(suffix: d, in: allAccounts) {
+            if !hasExplicitUnmatchedBankIBAN,
+               let d = matchingDigits,
+               let acc = SMSParser.findMatchingAccount(suffix: d, in: allAccounts) {
                 return acc
             }
             if let acc = SMSParser.findAccountInSMSText(trimmed, detectedBank: resolvedSMSBank, in: allAccounts) {
