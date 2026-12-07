@@ -2442,7 +2442,7 @@ enum SMSParser {
 
     private static func extractTimeComponents(in text: String) -> ExtractedTimeComponents? {
         // 1. 12-hour time with explicit AM/PM or Arabic ص/م (supports 1- or 2-digit hours)
-        let pattern12 = "(?i)(?:^|(?<=\\d)[Tt]|[^A-Za-z0-9:])(1[0-2]|0?[1-9]):([0-5][0-9])(?::([0-5][0-9]))?\\s*(am|pm|a\\.m\\.|p\\.m\\.|ص|م|صباحا|صباحاً|مساء|مساءً)(?![A-Za-z0-9\\u{0621}-\\u{064A}])"
+        let pattern12 = "(?i)(?:^|(?<=\\d)[Tt]|[^A-Za-z0-9:])(1[0-2]|0?[1-9]):([0-5][0-9])(?::([0-5][0-9]))?\\s*(am|pm|a\\.m\\.|p\\.m\\.|ص|م|صباحا|صباحاً|مساء|مساءً)(?![A-Za-z0-9\\u0621-\\u064A])"
         if let regex12 = try? NSRegularExpression(pattern: pattern12),
            let m = regex12.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
            let hrRange = Range(m.range(at: 1), in: text),
