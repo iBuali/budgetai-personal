@@ -1337,7 +1337,7 @@ enum SMSParser {
             comps.hour = 12
             if var d = cal.date(from: comps) {
                 if d > Date.now.addingTimeInterval(86_400), let prev = cal.date(byAdding: .year, value: -1, to: d) { d = prev }
-                resolvedDate = d
+                resolvedDate = applyTimeString(timeString, to: d) ?? d
             }
         }
 
@@ -2084,9 +2084,12 @@ enum SMSParser {
         }()
         for acc in accounts {
             let bankMatch = hasBank ? accountMatchesBank(acc, bank: trimmedBank) : false
+            let accMaskedIBAN = IBANMatcher.cleanMasked(acc.iban)
             let fullAccIBAN = IBANMatcher.cleanFull(acc.iban)
-            if fullAccIBAN.count >= 12 {
-                if IBANMatcher.cleanFull(scrubbed).contains(fullAccIBAN) {
+            if !accMaskedIBAN.isEmpty {
+                if IBANMatcher.isCompleteIBAN(accMaskedIBAN),
+                   fullAccIBAN.count >= 12,
+                   IBANMatcher.cleanFull(scrubbed).contains(fullAccIBAN) {
                     matchedAccounts.append((acc, 100, bankMatch))
                     continue
                 }
@@ -2097,8 +2100,7 @@ enum SMSParser {
                 }
             }
             var candidates = accountMatchCandidates(acc.smsMatch)
-            if fullAccIBAN.count >= 4 {
-                let tail4 = String(fullAccIBAN.suffix(4))
+            if let tail4 = BankNotificationExtractor.suffixDigits(of: acc.iban) {
                 if !candidates.contains(tail4) { candidates.append(tail4) }
             }
             guard !candidates.isEmpty else { continue }
@@ -2430,6 +2432,85 @@ enum SMSParser {
     }
 
     /// Extracts transaction date and optional time ("2026/10/27 15:26", "2026-10-27", "24-Oct", etc.).
+    private struct ExtractedTimeComponents {
+        let hour: Int
+        let minute: Int
+        let second: Int?
+        let formatted: String
+        let hasExplicitMeridiem: Bool
+    }
+
+    private static func extractTimeComponents(in text: String) -> ExtractedTimeComponents? {
+        // 1. 12-hour time with explicit AM/PM or Arabic ص/م (supports 1- or 2-digit hours)
+        let pattern12 = "(?i)(?:^|(?<=\\d)[Tt]|[^A-Za-z0-9:])(1[0-2]|0?[1-9]):([0-5][0-9])(?::([0-5][0-9]))?\\s*(am|pm|a\\.m\\.|p\\.m\\.|ص|م|صباحا|صباحاً|مساء|مساءً)(?![A-Za-z0-9\\u{0621}-\\u{064A}])"
+        if let regex12 = try? NSRegularExpression(pattern: pattern12),
+           let m = regex12.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let hrRange = Range(m.range(at: 1), in: text),
+           let minRange = Range(m.range(at: 2), in: text),
+           let merRange = Range(m.range(at: 4), in: text),
+           let rawHour = Int(text[hrRange]),
+           let minute = Int(text[minRange]) {
+            let sec: Int? = m.range(at: 3).location != NSNotFound
+                ? Range(m.range(at: 3), in: text).flatMap { Int(text[$0]) }
+                : nil
+            let meridiem = String(text[merRange]).lowercased()
+            let isPM = meridiem.hasPrefix("p") || meridiem.hasPrefix("م")
+            let hour24 = isPM ? (rawHour == 12 ? 12 : rawHour + 12) : (rawHour == 12 ? 0 : rawHour)
+            let formatted = sec.map { String(format: "%02d:%02d:%02d", hour24, minute, $0) }
+                ?? String(format: "%02d:%02d", hour24, minute)
+            return ExtractedTimeComponents(hour: hour24, minute: minute, second: sec, formatted: formatted, hasExplicitMeridiem: true)
+        }
+
+        // 2. 24-hour time (supports 1- or 2-digit hours, ISO 'T' prefix, optional seconds)
+        let pattern24 = "(?:^|(?<=\\d)[Tt]|[^A-Za-z0-9:])([01]?[0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9]))?(?![0-9:])"
+        if let regex24 = try? NSRegularExpression(pattern: pattern24),
+           let m = regex24.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let hrRange = Range(m.range(at: 1), in: text),
+           let minRange = Range(m.range(at: 2), in: text),
+           let hour = Int(text[hrRange]),
+           let minute = Int(text[minRange]) {
+            let sec: Int? = m.range(at: 3).location != NSNotFound
+                ? Range(m.range(at: 3), in: text).flatMap { Int(text[$0]) }
+                : nil
+            let formatted = sec.map { String(format: "%02d:%02d:%02d", hour, minute, $0) }
+                ?? String(format: "%02d:%02d", hour, minute)
+            return ExtractedTimeComponents(hour: hour, minute: minute, second: sec, formatted: formatted, hasExplicitMeridiem: false)
+        }
+        return nil
+    }
+
+    static func applyTimeString(_ timeString: String?, to baseDate: Date) -> Date? {
+        guard let timeString, !timeString.isEmpty else { return nil }
+        let parts = timeString.split(separator: ":").compactMap { Int($0) }
+        guard parts.count >= 2, (0...23).contains(parts[0]), (0...59).contains(parts[1]) else { return nil }
+        let sec = (parts.count >= 3 && (0...59).contains(parts[2])) ? parts[2] : 0
+        return Calendar.current.date(bySettingHour: parts[0], minute: parts[1], second: sec, of: baseDate)
+    }
+
+    static func resolveTransactionDate(parsedDate: Date?, parsedTime: String?, fallbackDate: Date = .now) -> Date {
+        let cal = Calendar.current
+        if let parsedDate {
+            if let parsedTime {
+                let comps = cal.dateComponents([.hour, .minute, .second], from: parsedDate)
+                let parts = parsedTime.split(separator: ":").compactMap { Int($0) }
+                if parts.count >= 2,
+                   (comps.hour != parts[0] || comps.minute != parts[1]),
+                   let adjusted = applyTimeString(parsedTime, to: parsedDate) {
+                    return adjusted
+                }
+            }
+            return parsedDate
+        }
+        if let timed = applyTimeString(parsedTime, to: fallbackDate) {
+            if timed > fallbackDate.addingTimeInterval(6 * 3600),
+               let prevDay = cal.date(byAdding: .day, value: -1, to: timed) {
+                return prevDay
+            }
+            return timed
+        }
+        return fallbackDate
+    }
+
     static func extractDate(in raw: String) -> Date? {
         extractDateAndTime(in: raw).date
     }
@@ -2439,35 +2520,67 @@ enum SMSParser {
         let cal = Calendar.current
         let now = Date.now
 
-        // Extract standalone 24h or 12h time if present (e.g. "15:26" or "15:26:10")
-        var extractedTime: String?
-        if let timeRegex = try? NSRegularExpression(pattern: "\\b([0-2][0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b"),
-           let tm = timeRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-           let tr = Range(tm.range(at: 1), in: text) {
-            extractedTime = String(text[tr])
+        // 0. Full ISO-8601 timestamp with explicit timezone offset / Z (converts accurately to device timezone)
+        if let isoRegex = try? NSRegularExpression(pattern: "\\b(20[0-9]{2}-[01][0-9]-[0-3][0-9][Tt][0-2][0-9]:[0-5][0-9]:[0-5][0-9](?:\\.[0-9]+)?(?:[Zz]|[+-][0-2][0-9]:?[0-5][0-9]))\\b"),
+           let im = isoRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let ir = Range(im.range(at: 1), in: text) {
+            let isoToken = String(text[ir])
+            let isoFrac = ISO8601DateFormatter()
+            isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let isoBasic = ISO8601DateFormatter()
+            isoBasic.formatOptions = [.withInternetDateTime]
+            if let isoDate = isoFrac.date(from: isoToken) ?? isoBasic.date(from: isoToken) {
+                let comps = cal.dateComponents([.hour, .minute, .second], from: isoDate)
+                let hhmm = (comps.second ?? 0) != 0
+                    ? String(format: "%02d:%02d:%02d", comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0)
+                    : String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
+                return (isoDate, hhmm)
+            }
         }
 
+        // Extract standalone or inline time (supports 24h, 12h AM/PM, Arabic ص/م, 1- or 2-digit hours)
+        let timeComps = extractTimeComponents(in: text)
+        let extractedTime = timeComps?.formatted
+
         let regexPatterns: [(String, [String])] = [
-            ("\\b(20[0-9]{2}/[01]?[0-9]/[0-3]?[0-9]\\s+[0-2][0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b",
-             ["yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd HH:mm", "yyyy/M/d HH:mm:ss", "yyyy/M/d HH:mm"]),
-            ("\\b(20[0-9]{2}-[01]?[0-9]-[0-3]?[0-9]\\s+[0-2][0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b",
-             ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-M-d HH:mm:ss", "yyyy-M-d HH:mm"]),
-            ("\\b([0-3]?[0-9]/[01]?[0-9]/20[0-9]{2}\\s+[0-2][0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b",
-             ["dd/MM/yyyy HH:mm:ss", "dd/MM/yyyy HH:mm", "d/M/yyyy HH:mm:ss", "d/M/yyyy HH:mm"]),
-            ("\\b([0-3]?[0-9]-[01]?[0-9]-20[0-9]{2}\\s+[0-2][0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b",
-             ["dd-MM-yyyy HH:mm:ss", "dd-MM-yyyy HH:mm", "d-M-yyyy HH:mm:ss", "d-M-yyyy HH:mm"]),
-            ("\\b([0-3]?[0-9]/[01]?[0-9]/[0-9]{2}\\s+[0-2][0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b",
-             ["dd/MM/yy HH:mm:ss", "dd/MM/yy HH:mm", "d/M/yy HH:mm:ss", "d/M/yy HH:mm"]),
-            ("\\b([0-3]?[0-9]-[01]?[0-9]-[0-9]{2}\\s+[0-2][0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b",
-             ["dd-MM-yy HH:mm:ss", "dd-MM-yy HH:mm", "d-M-yy HH:mm:ss", "d-M-yy HH:mm"]),
+            // Date + 24h time (space or T)
+            ("\\b(20[0-9]{2}/[01]?[0-9]/[0-3]?[0-9][\\sTt]+[0-2]?[0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b",
+             ["yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd HH:mm", "yyyy/M/d H:mm:ss", "yyyy/M/d H:mm"]),
+            ("\\b(20[0-9]{2}-[01]?[0-9]-[0-3]?[0-9][\\sTt]+[0-2]?[0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b",
+             ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-M-d H:mm:ss", "yyyy-M-d H:mm"]),
+            ("\\b([0-3]?[0-9]/[01]?[0-9]/20[0-9]{2}[\\sTt]+[0-2]?[0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b",
+             ["dd/MM/yyyy HH:mm:ss", "dd/MM/yyyy HH:mm", "d/M/yyyy H:mm:ss", "d/M/yyyy H:mm"]),
+            ("\\b([0-3]?[0-9]-[01]?[0-9]-20[0-9]{2}[\\sTt]+[0-2]?[0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b",
+             ["dd-MM-yyyy HH:mm:ss", "dd-MM-yyyy HH:mm", "d-M-yyyy H:mm:ss", "d-M-yyyy H:mm"]),
+            ("\\b([0-3]?[0-9]/[01]?[0-9]/[0-9]{2}[\\sTt]+[0-2]?[0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b",
+             ["dd/MM/yy HH:mm:ss", "dd/MM/yy HH:mm", "d/M/yy H:mm:ss", "d/M/yy H:mm"]),
+            ("\\b([0-3]?[0-9]-[01]?[0-9]-[0-9]{2}[\\sTt]+[0-2]?[0-9]:[0-5][0-9](?::[0-5][0-9])?)\\b",
+             ["dd-MM-yy HH:mm:ss", "dd-MM-yy HH:mm", "d-M-yy H:mm:ss", "d-M-yy H:mm"]),
+            // Numeric dates with 4-digit or 2-digit year (/, -, .)
             ("\\b(20[0-9]{2}/[01]?[0-9]/[0-3]?[0-9])\\b", ["yyyy/MM/dd", "yyyy/M/d"]),
             ("\\b(20[0-9]{2}-[01]?[0-9]-[0-3]?[0-9])\\b", ["yyyy-MM-dd", "yyyy-M-d"]),
+            ("\\b(20[0-9]{2}\\.[01]?[0-9]\\.[0-3]?[0-9])\\b", ["yyyy.MM.dd", "yyyy.M.d"]),
             ("\\b([0-3]?[0-9]/[01]?[0-9]/20[0-9]{2})\\b", ["dd/MM/yyyy", "d/M/yyyy"]),
             ("\\b([0-3]?[0-9]-[01]?[0-9]-20[0-9]{2})\\b", ["dd-MM-yyyy", "d-M-yyyy"]),
+            ("\\b([0-3]?[0-9]\\.[01]?[0-9]\\.20[0-9]{2})\\b", ["dd.MM.yyyy", "d.M.yyyy"]),
             ("\\b([0-3]?[0-9]/[01]?[0-9]/[0-9]{2})\\b", ["dd/MM/yy", "d/M/yy"]),
             ("\\b([0-3]?[0-9]-[01]?[0-9]-[0-9]{2})\\b", ["dd-MM-yy", "d-M-yy"]),
-            ("(?i)\\b([0-3]?[0-9][\\s\\-](?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*(?:[\\s\\-,]+20[0-9]{2})?)\\b",
-             ["dd-MMM-yyyy", "d-MMM-yyyy", "dd MMM yyyy", "d MMM yyyy", "dd-MMM", "d-MMM", "dd MMM", "d MMM"])
+            ("\\b([0-3]?[0-9]\\.[01]?[0-9]\\.[0-9]{2})\\b", ["dd.MM.yy", "d.M.yy"]),
+            // Named month day-first (with -, /, or space; 4-digit year, 2-digit year, or yearless)
+            ("(?i)\\b([0-3]?[0-9][\\s\\-/]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*(?:[\\s\\-/,]+(?:20)?[0-9]{2})?)\\b",
+             ["dd-MMM-yyyy", "d-MMM-yyyy", "dd/MMM/yyyy", "d/MMM/yyyy", "dd MMM yyyy", "d MMM yyyy",
+              "dd-MMM-yy", "d-MMM-yy", "dd/MMM/yy", "d/MMM/yy", "dd MMM yy", "d MMM yy",
+              "dd-MMM", "d-MMM", "dd/MMM", "d/MMM", "dd MMM", "d MMM"]),
+            // Named month first (e.g. "Dec 07, 2026" or "December 7, 2026" or "Dec 07")
+            ("(?i)\\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[\\s\\-/]+[0-3]?[0-9](?:[\\s\\-,]+(?:20)?[0-9]{2})?)\\b",
+             ["MMM dd, yyyy", "MMM d, yyyy", "MMM dd yyyy", "MMM d yyyy", "MMM-dd-yyyy", "MMM/dd/yyyy",
+              "MMMM dd, yyyy", "MMMM d, yyyy", "MMM dd, yy", "MMM d, yy", "MMM dd yy", "MMM d yy",
+              "MMM dd", "MMM d"]),
+            // Yearless numeric date (e.g. "on 07/12", "on 24/10", "date: 07-12")
+            ("(?i)(?:\\bon|\\bdate(?:d)?|\\bat|بتاريخ|في)\\s+([0-3]?[0-9][/-][01]?[0-9])\\b(?![/-][0-9])",
+             ["dd/MM", "d/M", "dd-MM", "d-M"]),
+            ("(?<![0-9/\\-.])([0-3]?[0-9]/[01]?[0-9])(?![0-9/\\-.])",
+             ["dd/MM", "d/M"])
         ]
 
         let df = DateFormatter()
@@ -2477,24 +2590,33 @@ enum SMSParser {
             guard let regex = try? NSRegularExpression(pattern: pattern),
                   let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
                   let r = Range(match.range(at: 1), in: text) else { continue }
-            let token = String(text[r]).replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            let token = String(text[r])
+                .replacingOccurrences(of: "[Tt]", with: " ", options: .regularExpression)
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .replacingOccurrences(of: "\\s*,\\s*", with: ", ", options: .regularExpression)
             for fmt in formats {
                 df.dateFormat = fmt
                 if var parsed = df.date(from: token) {
                     if !fmt.contains("y") {
                         var comps = cal.dateComponents([.month, .day], from: parsed)
                         comps.year = cal.component(.year, from: now)
-                        parsed = cal.date(from: comps) ?? parsed
-                    }
-                    if !fmt.contains("H") {
-                        if let extractedTime {
-                            let parts = extractedTime.split(separator: ":").compactMap { Int($0) }
-                            if parts.count >= 2 {
-                                parsed = cal.date(bySettingHour: parts[0], minute: parts[1], second: parts.count >= 3 ? parts[2] : 0, of: parsed) ?? parsed
+                        if var resolved = cal.date(from: comps) {
+                            if resolved > now.addingTimeInterval(86_400),
+                               let prev = cal.date(byAdding: .year, value: -1, to: resolved) {
+                                resolved = prev
                             }
-                        } else {
-                            parsed = cal.date(bySettingHour: 12, minute: 0, second: 0, of: parsed) ?? parsed
+                            parsed = resolved
                         }
+                    }
+                    if let timeComps, (!fmt.contains("H") || timeComps.hasExplicitMeridiem) {
+                        parsed = cal.date(
+                            bySettingHour: timeComps.hour,
+                            minute: timeComps.minute,
+                            second: timeComps.second ?? 0,
+                            of: parsed
+                        ) ?? parsed
+                    } else if !fmt.contains("H") {
+                        parsed = cal.date(bySettingHour: 12, minute: 0, second: 0, of: parsed) ?? parsed
                     }
                     return (parsed, extractedTime)
                 }

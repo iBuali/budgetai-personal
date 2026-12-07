@@ -458,7 +458,26 @@ struct BankNotificationCaptureTests {
         #expect(IBANMatcher.bestMatchingAccount(forToken: "BH85BIBB3876", in: accounts)?.id == bisbAcc.id)
         #expect(IBANMatcher.bestMatchingAccount(forToken: "****3876", in: accounts)?.id == bisbAcc.id)
 
-        // 3. Ambiguous last-4 digits across multiple accounts must NOT select an account arbitrarily
+        // 3. Masked IBAN stored directly in account.iban (e.g. "BH65ABCO******1101" or "BH65ABCO**1101")
+        let maskedIlaAcc = Account(name: "ila Masked", kind: .bank, institution: "ila", balance: 300.0)
+        maskedIlaAcc.iban = "BH65ABCO******1101"
+        let shortMaskedIlaAcc = Account(name: "ila Short Masked", kind: .bank, institution: "ila", balance: 300.0)
+        shortMaskedIlaAcc.iban = "BH65ABCO**1101"
+        let wrongSuffixIlaAcc = Account(name: "ila Other", kind: .bank, institution: "ila", balance: 300.0)
+        wrongSuffixIlaAcc.iban = "BH65ABCO******2202"
+        context.insert(maskedIlaAcc)
+        context.insert(shortMaskedIlaAcc)
+        context.insert(wrongSuffixIlaAcc)
+        try? context.save()
+
+        #expect(IBANMatcher.bestMatchingAccount(forToken: "BH65ABCO00000000001101", in: [maskedIlaAcc, wrongSuffixIlaAcc])?.id == maskedIlaAcc.id)
+        #expect(IBANMatcher.bestMatchingAccount(forToken: "BH65ABCO**********1101", in: [maskedIlaAcc, wrongSuffixIlaAcc])?.id == maskedIlaAcc.id)
+        #expect(IBANMatcher.bestMatchingAccount(forToken: "BH65ABCO1101", in: [maskedIlaAcc, wrongSuffixIlaAcc])?.id == maskedIlaAcc.id)
+        #expect(IBANMatcher.bestMatchingAccount(forToken: "****1101", in: [maskedIlaAcc, wrongSuffixIlaAcc])?.id == maskedIlaAcc.id)
+        #expect(IBANMatcher.bestMatchingAccount(forToken: "BH65ABCO00000000001101", in: [shortMaskedIlaAcc, wrongSuffixIlaAcc])?.id == shortMaskedIlaAcc.id)
+        #expect(IBANMatcher.bestMatchingAccount(forToken: "BH65ABCO******1101", in: [shortMaskedIlaAcc, wrongSuffixIlaAcc])?.id == shortMaskedIlaAcc.id)
+
+        // 4. Ambiguous last-4 digits across multiple accounts must NOT select an account arbitrarily
         #expect(IBANMatcher.bestMatchingAccount(forToken: "****9999", in: accounts) == nil)
         #expect(IBANMatcher.bestMatchingAccount(forToken: "9999", in: accounts) == nil)
     }
@@ -539,6 +558,10 @@ struct BankNotificationCaptureTests {
             #expect(tx.recipientAccountOrIBAN == "BH65ABCO1101")
             #expect(tx.smsBalance == 876.531)
             #expect(tx.smsToBalance == 880.274)
+            let smsChunks = (tx.rawText ?? "").components(separatedBy: "\n\n---\n\n").filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            #expect(smsChunks.count == 2)
+            #expect(!smsChunks.contains(where: { $0.contains("FAWRI+ Payment - BD 0.1") }))
+            #expect(tx.notificationBody?.contains("FAWRI+ Payment - BD 0.1") == true)
         }
     }
 
@@ -583,6 +606,10 @@ struct BankNotificationCaptureTests {
         #expect(smsTx.recipientAccountOrIBAN == "BH85BIBB3876")
         #expect(smsTx.smsReference == "ALS103KBN005A0I4")
         #expect(smsTx.notificationReference == "6375374064-BP17964926713BZV-R")
+        let smsChunks = (smsTx.rawText ?? "").components(separatedBy: "\n\n---\n\n").filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        #expect(smsChunks.count == 1)
+        #expect(!smsChunks[0].contains("FAWRI+ Payment - BD 20.0"))
+        #expect(smsTx.notificationBody?.contains("received from: Najeeb") == true)
     }
 
     @Test func realWorldCaseBMerchantPaymentEnrichesShopNameAndPhoneAndStaysOutgoing() async throws {
@@ -627,6 +654,10 @@ struct BankNotificationCaptureTests {
         #expect(smsTx.recipientAccountOrIBAN == "BH89ALSA0000")
         #expect(smsTx.smsReference == "BIB103KBN000JYL5")
         #expect(smsTx.notificationReference == "6374808110-BP17964867185NPJ")
+        let smsChunks = (smsTx.rawText ?? "").components(separatedBy: "\n\n---\n\n").filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        #expect(smsChunks.count == 1)
+        #expect(!smsChunks[0].contains("FAWRI+ Payment - BD 1.75"))
+        #expect(smsTx.notificationBody?.contains("credited to:tood one mart") == true)
     }
 
     @Test func realWorldCaseCMisleadingWasCreditedWordingIsOutgoingWhenUserOwnsSenderIBAN() async throws {
@@ -694,5 +725,173 @@ struct BankNotificationCaptureTests {
 
         let allTxs = (try? context.fetch(FetchDescriptor<MoneyTransaction>())) ?? []
         #expect(allTxs.count == 2)
+    }
+
+    @Test func internalTransferBankAlertsViaNotificationIntentAssignBalancesToCorrectAccounts() async throws {
+        // Reproduces user's screenshot scenario where BisB & ila alerts also arrive via bankNotification
+        // (and verifies BenefitPay notifications + single-IBAN BisB/ila alerts always assign balances to the matching account).
+        for orderReversed in [false, true] {
+            let context = makeCleanContext()
+
+            let bisbAcc = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 868.631)
+            bisbAcc.iban = "BH85BIBB00200001693876"
+            bisbAcc.smsMatch = "3876"
+
+            let ilaAcc = Account(name: "ila", kind: .bank, institution: "ila", balance: 880.274)
+            ilaAcc.iban = "BH65ABCO00000000001101"
+            ilaAcc.smsMatch = "1101"
+
+            context.insert(bisbAcc)
+            context.insert(ilaAcc)
+            try? context.save()
+
+            let bpCreditNotif = TransactionCaptureInput(
+                source: .bankNotification,
+                title: "BenefitPay",
+                body: """
+                FAWRI+ Payment - BD 0.1 was credited to:ila Bank
+                From IBAN: BH85BIBB******3876
+                To IBAN: BH65ABCO******1101
+                Reference no: 6381719201-BP1796637805XOYJ-R
+                Credited on: 06/12/2026 07:48
+                """,
+                sourceAppIdentifier: "bh.benefit.benefitpay",
+                forceApprove: true
+            )
+
+            let bpDebitNotif = TransactionCaptureInput(
+                source: .bankNotification,
+                title: "BenefitPay",
+                body: """
+                FAWRI+ Payment - BD 0.1 received from: Bisb
+                From IBAN: BH85BIBB******3876
+                To IBAN: BH65ABCO******1101
+                Reference no: 6381719121-BP1796637805XOYJ
+                Credited on: 06/12/2026 07:48
+                """,
+                sourceAppIdentifier: "bh.benefit.benefitpay",
+                forceApprove: true
+            )
+
+            let ilaAlertViaNotif = TransactionCaptureInput(
+                source: .bankNotification,
+                body: "Success! Fawri+ transfer of BHD 0.100 from IBAN ****3876 credited to BHD Ac on 06/12/2026 07:48 Ref BIB103KBP000SR52 Balance BHD 880.374 Enquiry 17123456",
+                forceApprove: true
+            )
+
+            let bisbAlertViaNotif = TransactionCaptureInput(
+                source: .bankNotification,
+                body: "Fawri+ payment BHD0.100, ref: BIB103KBP000SR52 was credited to IBAN ending 1101 on 2026/12/06 07:48. Balance BHD868.531. Tel: 17515151",
+                forceApprove: true
+            )
+
+            if orderReversed {
+                _ = await SMSImporter.importCapture(ilaAlertViaNotif, context: context)
+                _ = await SMSImporter.importCapture(bisbAlertViaNotif, context: context)
+                _ = await SMSImporter.importCapture(bpCreditNotif, context: context)
+                _ = await SMSImporter.importCapture(bpDebitNotif, context: context)
+            } else {
+                _ = await SMSImporter.importCapture(bpCreditNotif, context: context)
+                _ = await SMSImporter.importCapture(bpDebitNotif, context: context)
+                _ = await SMSImporter.importCapture(ilaAlertViaNotif, context: context)
+                _ = await SMSImporter.importCapture(bisbAlertViaNotif, context: context)
+            }
+
+            let allTxs = (try? context.fetch(FetchDescriptor<MoneyTransaction>())) ?? []
+            #expect(allTxs.count == 1)
+            let tx = try #require(allTxs.first)
+            #expect(tx.category == .internalTransfer)
+            #expect(tx.accountID == bisbAcc.id)
+            #expect(tx.toAccountID == ilaAcc.id)
+            #expect(tx.smsBalance == 868.531)
+            #expect(tx.smsToBalance == 880.374)
+            #expect(abs(bisbAcc.balance - 868.531) < 0.01)
+            #expect(abs(ilaAcc.balance - 880.374) < 0.01)
+            let smsChunks = (tx.rawText ?? "").components(separatedBy: "\n\n---\n\n").filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            #expect(smsChunks.count == 2)
+            #expect(!smsChunks.contains(where: { $0.contains("BP1796637805XOYJ") }))
+            #expect(tx.notificationBody?.contains("BP1796637805XOYJ") == true)
+        }
+    }
+
+    @Test func smsTransactionTimeOverridesPhoneTimeAcrossAllDateFormats() async throws {
+        let cal = Calendar.current
+
+        // 1. 12-hour PM with single-digit hour & "at": "on 07/12/2026 at 2:15 PM"
+        let pmRes = SMSParser.extractDateAndTime(in: "Card ending 1234 used for BHD 10.000 at MUHARRAQ CLUB SERVICE STATIA BH on 07/12/2026 at 2:15 PM")
+        let pmDate = try #require(pmRes.date)
+        #expect(pmRes.time == "14:15")
+        #expect(cal.component(.hour, from: pmDate) == 14)
+        #expect(cal.component(.minute, from: pmDate) == 15)
+
+        // 2. 12-hour PM directly after numeric date: "07/12/2026 02:15 PM"
+        let inlinePM = SMSParser.extractDateAndTime(in: "Purchase BHD 10.000 at Station on 07/12/2026 02:15 PM")
+        let inlinePMDate = try #require(inlinePM.date)
+        #expect(inlinePM.time == "14:15")
+        #expect(cal.component(.hour, from: inlinePMDate) == 14)
+        #expect(cal.component(.minute, from: inlinePMDate) == 15)
+
+        // 3. Yearless dd/MM with time: "on 07/12 at 09:05"
+        let yearless = SMSParser.extractDateAndTime(in: "Purchase BHD 10.000 at MUHARRAQ CLUB SERVICE STATIA on 07/12 at 9:05")
+        let yearlessDate = try #require(yearless.date)
+        #expect(yearless.time == "09:05")
+        #expect(cal.component(.month, from: yearlessDate) == 12)
+        #expect(cal.component(.day, from: yearlessDate) == 7)
+        #expect(cal.component(.hour, from: yearlessDate) == 9)
+        #expect(cal.component(.minute, from: yearlessDate) == 5)
+
+        // 4. Dot-separated & month-first & ISO-T date formats
+        let dotRes = SMSParser.extractDateAndTime(in: "BHD 10.000 on 07.12.2026 16:40")
+        #expect(dotRes.time == "16:40")
+        #expect(cal.component(.hour, from: try #require(dotRes.date)) == 16)
+
+        let monthFirstRes = SMSParser.extractDateAndTime(in: "BHD 10.000 on Dec 07, 2026 at 3:45 PM")
+        #expect(monthFirstRes.time == "15:45")
+        #expect(cal.component(.hour, from: try #require(monthFirstRes.date)) == 15)
+
+        let isoRes = SMSParser.extractDateAndTime(in: "BHD 10.000 at Station 2026-12-07T14:18:30")
+        #expect(isoRes.time == "14:18:30")
+        #expect(cal.component(.hour, from: try #require(isoRes.date)) == 14)
+        #expect(cal.component(.minute, from: try #require(isoRes.date)) == 18)
+
+        // 5. Time-only SMS uses SMS time instead of phone clock when imported
+        let context = makeCleanContext()
+        let bisb = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 500.0)
+        bisb.smsMatch = "3876"
+        context.insert(bisb)
+        try? context.save()
+
+        let timeOnlyOutcome = await SMSImporter.importText(
+            "BisB: Purchase of BHD 10.000 at MUHARRAQ CLUB SERVICE STATIA BH using card 3876 at 11:22. Avl Bal BHD 490.000. Tel: 17515151",
+            context: context,
+            forceApprove: true
+        )
+        let timeOnlyTx = try #require(timeOnlyOutcome.transaction)
+        #expect(cal.component(.hour, from: timeOnlyTx.date) == 11)
+        #expect(cal.component(.minute, from: timeOnlyTx.date) == 22)
+
+        // 6. Notification received earlier with phone timestamp (no time in body) -> enriched SMS updates tx.date to SMS time
+        let latePhoneTime = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 15, minute: 6))!
+        let earlyNotif = TransactionCaptureInput(
+            source: .bankNotification,
+            title: "BisB Card Alert",
+            body: "BHD 11.500 spent on card ****3876 at MUHARRAQ CLUB SERVICE STATIA BH Ref BIB998877",
+            sourceAppIdentifier: "com.bisb.mobile",
+            receivedDate: latePhoneTime,
+            forceApprove: true
+        )
+        let nOutcome = await SMSImporter.importCapture(earlyNotif, context: context)
+        let nTx = try #require(nOutcome.transaction)
+        #expect(cal.component(.hour, from: nTx.date) == 15)
+
+        let actualSMS = await SMSImporter.importText(
+            "BisB: Purchase of BHD 11.500 at MUHARRAQ CLUB SERVICE STATIA BH using card 3876 on 07/12/2026 14:12. Ref: BIB998877. Avl Bal BHD 490.000. Tel: 17515151",
+            context: context,
+            forceApprove: true
+        )
+        let updatedTx = try #require(actualSMS.transaction)
+        #expect(updatedTx.id == nTx.id)
+        #expect(cal.component(.hour, from: updatedTx.date) == 14)
+        #expect(cal.component(.minute, from: updatedTx.date) == 12)
     }
 }

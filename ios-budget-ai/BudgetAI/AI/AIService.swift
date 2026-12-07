@@ -152,7 +152,8 @@ enum AIService {
             df.locale = Locale(identifier: "en_US_POSIX")
             df.dateFormat = "yyyy-MM-dd"
             if let d = df.date(from: ds) {
-                date = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: d)
+                date = SMSParser.applyTimeString(fallbackTime, to: d)
+                    ?? Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: d)
             }
         }
 
@@ -823,7 +824,12 @@ enum SMSImporter {
             manualBank: resolvedSMSBank,
             accountID: target
         )
-        let resolvedDate = p.date ?? activeCaptureInput.receivedDate ?? .now
+        let resolvedParsedTime = p.timeString ?? SMSParser.extractDateAndTime(in: trimmed).time
+        let resolvedDate = SMSParser.resolveTransactionDate(
+            parsedDate: p.date,
+            parsedTime: resolvedParsedTime,
+            fallbackDate: activeCaptureInput.receivedDate ?? .now
+        )
 
         // Cross-source duplicate detection & enrichment (runs before SMS-only merge logic so SMS & Notification enrich seamlessly).
         let crossMatchStart = Calendar.current.date(byAdding: .day, value: -2, to: resolvedDate) ?? resolvedDate
@@ -864,6 +870,13 @@ enum SMSImporter {
                let fromAcc = accountsByID[upgrade.fromID],
                let toAcc = accountsByID[upgrade.toID] {
                 Ledger.edit(matchedExisting, context: context) { tx in
+                    if source == .sms {
+                        let existingHasSMSTime = tx.rawText.flatMap { SMSParser.extractDateAndTime(in: $0).time } != nil
+                        if (tx.source == .bankNotification && (p.date != nil || resolvedParsedTime != nil))
+                            || (!existingHasSMSTime && resolvedParsedTime != nil) {
+                            tx.date = resolvedDate
+                        }
+                    }
                     // If the existing single-leg record held the destination account's SMS balance, move it to `smsToBalance`
                     if tx.accountID == upgrade.toID, let prevBal = tx.smsBalance, tx.smsToBalance == nil {
                         tx.smsToBalance = prevBal
@@ -884,7 +897,14 @@ enum SMSImporter {
                         tx.smsBank = combined
                     }
                     if let bal = p.balance {
-                        let isDest = (target != nil && target == upgrade.toID) || isIncomingDirection
+                        let isDest = TransactionEnrichmentEngine.isDestinationAccountLeg(
+                            rawText: trimmed,
+                            reportingBank: extracted.reportingBankName ?? resolvedSMSBank,
+                            resolvedTargetID: target,
+                            fromAccount: fromAcc,
+                            toAccount: toAcc,
+                            fallbackIsIncome: isIncomingDirection
+                        )
                         if isDest && tx.smsToBalance == nil {
                             tx.smsToBalance = bal
                         } else if !isDest && tx.smsBalance == nil {
@@ -908,7 +928,7 @@ enum SMSImporter {
                 Ledger.edit(matchedExisting, context: context) { tx in
                     tx.source = .sms
                     tx.amount = p.amount
-                    if let smsDate = p.date { tx.date = smsDate }
+                    if p.date != nil || resolvedParsedTime != nil { tx.date = resolvedDate }
                     tx.isIncome = p.isIncome
                     tx.category = p.category
                     if let sub = p.subcategory { tx.subcategory = sub }
@@ -928,16 +948,29 @@ enum SMSImporter {
                 }
             } else {
                 // SMS arrived first (preserve SMS classification, amount, date, direction!) OR enriching an existing internal transfer
+                if source == .sms {
+                    let existingHasSMSTime = matchedExisting.rawText.flatMap { SMSParser.extractDateAndTime(in: $0).time } != nil
+                    if (matchedExisting.source == .bankNotification && (p.date != nil || resolvedParsedTime != nil))
+                        || (!existingHasSMSTime && resolvedParsedTime != nil) {
+                        matchedExisting.date = resolvedDate
+                    }
+                }
                 if matchedExisting.category == .internalTransfer || matchedExisting.smsTransactionType == .internalTransfer,
                    let bal = p.balance {
                     let isDestLeg: Bool = {
+                        if let fromID = matchedExisting.accountID, let fromAcc = accountsByID[fromID],
+                           let toID = matchedExisting.toAccountID, let toAcc = accountsByID[toID] {
+                            return TransactionEnrichmentEngine.isDestinationAccountLeg(
+                                rawText: trimmed,
+                                reportingBank: extracted.reportingBankName ?? resolvedSMSBank,
+                                resolvedTargetID: target,
+                                fromAccount: fromAcc,
+                                toAccount: toAcc,
+                                fallbackIsIncome: isIncomingDirection
+                            )
+                        }
                         if let t = target, t == matchedExisting.toAccountID { return true }
                         if let t = target, t == matchedExisting.accountID { return false }
-                        if let b = resolvedSMSBank, !IBANMatcher.isPaymentRailBank(b),
-                           let toID = matchedExisting.toAccountID, let toAcc = accountsByID[toID],
-                           SMSParser.accountMatchesBank(toAcc, bank: b) {
-                            return true
-                        }
                         return isIncomingDirection
                     }()
                     if isDestLeg && matchedExisting.smsToBalance == nil {
@@ -1171,7 +1204,9 @@ enum SMSImporter {
             accountID: target
         )
         tx.subcategory = p.subcategory
-        tx.rawText = trimmed
+        let initialIsAppNotif = TransactionEnrichmentEngine.isAppNotificationChunk(trimmed)
+            || (source == .bankNotification && !TransactionEnrichmentEngine.hasBankSMSSignature(trimmed))
+        tx.rawText = initialIsAppNotif ? nil : trimmed
         tx.aiCategorized = usedAI
         tx.smsBalance = p.balance
         tx.smsBank = resolvedSMSBank
@@ -1413,7 +1448,12 @@ enum SMSImporter {
         let incomingRef = parsed.referenceNumber?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !incomingRef.isEmpty else { return nil }
 
-        let incomingDate = parsed.date ?? .now
+        let incomingTime = parsed.timeString ?? SMSParser.extractDateAndTime(in: rawSMS).time
+        let incomingDate = SMSParser.resolveTransactionDate(
+            parsedDate: parsed.date,
+            parsedTime: incomingTime,
+            fallbackDate: .now
+        )
         let startWindow = incomingDate.addingTimeInterval(-86_400)
         let endWindow = incomingDate.addingTimeInterval(86_400)
         let descriptor = FetchDescriptor<MoneyTransaction>(
@@ -1423,7 +1463,6 @@ enum SMSImporter {
         let candidates = (try? context.fetch(descriptor)) ?? []
         guard !candidates.isEmpty else { return nil }
 
-        let incomingTime = parsed.timeString ?? SMSParser.extractDateAndTime(in: rawSMS).time
         let incomingIsIncome = parsed.transactionType.isIncomeDirection
 
         for existing in candidates where existing.source.isBankAlert {
@@ -1511,6 +1550,9 @@ enum SMSImporter {
             }()
 
             Ledger.edit(existing, context: context) { tx in
+                if existingTime == nil && incomingTime != nil {
+                    tx.date = incomingDate
+                }
                 tx.amount = highestAmount
                 tx.smsBalance = lowestBalance
                 if let mergedAccountID { tx.accountID = mergedAccountID }
@@ -1854,7 +1896,12 @@ enum SMSImporter {
         forceApprove: Bool,
         context: ModelContext
     ) -> SMSImportOutcome? {
-        let incomingDate = parsed.date ?? .now
+        let incomingTime = parsed.timeString ?? SMSParser.extractDateAndTime(in: rawSMS).time
+        let incomingDate = SMSParser.resolveTransactionDate(
+            parsedDate: parsed.date,
+            parsedTime: incomingTime,
+            fallbackDate: .now
+        )
         let startWindow = incomingDate.addingTimeInterval(-86_400)
         let endWindow = incomingDate.addingTimeInterval(86_400)
         let descriptor = FetchDescriptor<MoneyTransaction>(
@@ -1867,7 +1914,6 @@ enum SMSImporter {
         let allAccounts = (try? context.fetch(FetchDescriptor<Account>(sortBy: [SortDescriptor(\.createdAt)]))) ?? []
         let accountsByID = Dictionary(uniqueKeysWithValues: allAccounts.map { ($0.id, $0) })
 
-        let incomingTime = parsed.timeString ?? SMSParser.extractDateAndTime(in: rawSMS).time
         let newRole: SMSTransactionType = {
             if parsed.category == .internalTransfer || parsed.toAccountID != nil { return .internalTransfer }
             if rawParsedType.isTransferType { return rawParsedType }
@@ -1974,6 +2020,9 @@ enum SMSImporter {
 
             // Update the existing transaction in-place so there is only ONE transaction in the database
             Ledger.edit(existing, context: context) { tx in
+                if existingTime == nil && incomingTime != nil {
+                    tx.date = incomingDate
+                }
                 tx.smsTransactionType = .internalTransfer
                 tx.category = .internalTransfer
                 tx.isIncome = false

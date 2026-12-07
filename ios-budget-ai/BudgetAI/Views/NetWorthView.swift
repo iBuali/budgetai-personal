@@ -469,18 +469,18 @@ struct AccountEditor: View {
                 }
                 if kind == .bank {
                     Section {
-                        TextField("Full IBAN, e.g. BH85BIBB00100001233876", text: $iban)
+                        TextField("IBAN, e.g. BH85BIBB******3876 or full IBAN", text: $iban)
                             .textInputAutocapitalization(.characters)
                             .autocorrectionDisabled()
                             .onChange(of: iban) { _, v in
                                 let normalized = SMSParser.normalizeText(v).uppercased()
-                                let filtered = String(normalized.filter { $0.isLetter || $0.isNumber }.prefix(34))
+                                let filtered = String(normalized.filter { $0.isLetter || $0.isNumber || $0 == "*" }.prefix(34))
                                 if filtered != v { iban = filtered }
                             }
                     } header: {
-                        Text("Full IBAN")
+                        Text("IBAN")
                     } footer: {
-                        Text("Optional. Adding your full IBAN lets FALAK accurately match full, masked (e.g. BH85BIBB******3876), and last-digit IBANs in bank SMS and app notifications.")
+                        Text("Optional. Adding your full or masked IBAN (e.g. BH85BIBB******3876) lets FALAK accurately match full, masked, and last-digit IBANs in bank SMS and app notifications.")
                     }
                 }
                 if kind == .bank || kind == .creditCard || kind == .cash {

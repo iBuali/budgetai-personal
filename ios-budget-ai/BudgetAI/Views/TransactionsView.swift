@@ -1070,12 +1070,12 @@ struct TransactionDetailView: View {
 
     private var senderDisplayText: String {
         let parties = resolvedTransferParties
-        let fullOrMasked = tx.senderAccountOrIBAN?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffix = parties.senderSuffix
+        let suffix4 = parties.senderSuffix.flatMap { BankNotificationExtractor.suffixDigits(of: $0) }
+            ?? parties.senderSuffix
+            ?? BankNotificationExtractor.suffixDigits(of: tx.senderAccountOrIBAN)
         let tokenDisplay: String? = {
-            if let f = fullOrMasked, !f.isEmpty { return f }
-            if let s = suffix, !s.isEmpty { return "••\(s)" }
-            return nil
+            guard let s = suffix4, !s.isEmpty else { return nil }
+            return "••\(s)"
         }()
         if isAccountTransfer, let account {
             if let tokenDisplay { return "\(account.name) · \(tokenDisplay)" }
@@ -1098,12 +1098,12 @@ struct TransactionDetailView: View {
 
     private var recipientDisplayText: String {
         let parties = resolvedTransferParties
-        let fullOrMasked = tx.recipientAccountOrIBAN?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffix = parties.recipientSuffix
+        let suffix4 = parties.recipientSuffix.flatMap { BankNotificationExtractor.suffixDigits(of: $0) }
+            ?? parties.recipientSuffix
+            ?? BankNotificationExtractor.suffixDigits(of: tx.recipientAccountOrIBAN)
         let tokenDisplay: String? = {
-            if let f = fullOrMasked, !f.isEmpty { return f }
-            if let s = suffix, !s.isEmpty { return "••\(s)" }
-            return nil
+            guard let s = suffix4, !s.isEmpty else { return nil }
+            return "••\(s)"
         }()
         let isTwoSMSInternalTransfer = rawSMSMessages.count > 1 && (tx.category == .internalTransfer || tx.effectiveTransactionType == .internalTransfer)
         let matchedDest: Account? = {
@@ -1131,9 +1131,25 @@ struct TransactionDetailView: View {
 
     private var rawSMSMessages: [String] {
         guard let raw = tx.rawText, !raw.isEmpty else { return [] }
-        return raw.components(separatedBy: "\n\n---\n\n")
+        let notifChunks: [String] = (tx.notificationBody ?? "")
+            .components(separatedBy: "\n---\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let chunks = raw.components(separatedBy: "\n\n---\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { chunk in
+                guard !chunk.isEmpty else { return false }
+                if TransactionEnrichmentEngine.isAppNotificationChunk(chunk) {
+                    return false
+                }
+                if !TransactionEnrichmentEngine.hasBankSMSSignature(chunk),
+                   notifChunks.contains(where: { chunk.localizedCaseInsensitiveContains($0) || $0.localizedCaseInsensitiveContains(chunk) }) {
+                    return false
+                }
+                return true
+            }
+        let maxCount = (tx.category == .internalTransfer || tx.effectiveTransactionType == .internalTransfer) ? 2 : 1
+        return Array(chunks.prefix(maxCount))
     }
 
     private var hasUnsavedName: Bool {
@@ -2125,71 +2141,19 @@ struct TransactionDetailView: View {
     @ViewBuilder
     private var smsDetailsSection: some View {
         Section("SMS Details") {
-            let bankOptions: [SheetPickerOption<String>] = {
-                var opts = [SheetPickerOption(id: "", title: "Unknown / Not set", symbol: "questionmark.circle", color: Theme.secondaryInk)]
-                if let currentBank = tx.smsBank, !currentBank.isEmpty,
-                   !BahrainBankCatalog.allBanks.contains(where: { $0.caseInsensitiveCompare(currentBank) == .orderedSame }) {
-                    opts.append(SheetPickerOption(id: currentBank, title: currentBank, symbol: "building.columns", color: Theme.cobalt))
-                }
-                opts.append(contentsOf: BahrainBankCatalog.allBanks.map {
-                    SheetPickerOption(id: $0, title: $0, symbol: "building.columns", color: Theme.secondaryInk)
-                })
-                return opts
-            }()
-            SheetPickerRow(
-                title: "SMS sender bank",
-                selection: Binding(
-                    get: { tx.smsBank ?? "" },
-                    set: { newBank in
-                        commitPendingEdits(silent: true)
-                        let clean = newBank.isEmpty ? nil : newBank
-                        Ledger.edit(tx, context: context) { target in
-                            target.smsBank = clean
-                        }
-                        try? context.save()
-                        appState.show(clean.map { "Bank set to \($0)" } ?? "Cleared SMS bank")
-                    }
-                ),
-                options: bankOptions,
-                addConfig: SheetPickerAddConfig(
-                    title: "Create Sender Bank",
-                    placeholder: "Bank or sender name",
-                    message: "Enter a bank or SMS sender name to add it to your sender bank list.",
-                    onAdd: { name in
-                        if let created = BahrainBankCatalog.addCustomBank(name) {
-                            commitPendingEdits(silent: true)
-                            Ledger.edit(tx, context: context) { target in
-                                target.smsBank = created
-                            }
-                            try? context.save()
-                            appState.show("Created & set bank to \(created)")
-                        }
-                    }
-                )
-            )
-
             LabeledContent("Reference") {
                 Text((tx.smsReference?.isEmpty == false) ? tx.smsReference! : "—")
                     .font(.subheadline.monospaced())
                     .foregroundStyle(Theme.ink)
             }
 
-            if let notifRef = tx.notificationReference, !notifRef.isEmpty, notifRef != tx.smsReference {
-                LabeledContent("Notification Ref") {
-                    Text(notifRef)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(Theme.secondaryInk)
-                        .multilineTextAlignment(.trailing)
-                }
-            }
-
-            LabeledContent("Sender IBAN / Account") {
+            LabeledContent("From account") {
                 Text(senderDisplayText)
                     .font(.subheadline.monospacedDigit())
                     .foregroundStyle(Theme.ink)
             }
 
-            LabeledContent("Recipient IBAN / Account") {
+            LabeledContent("To account") {
                 Text(recipientDisplayText)
                     .font(.subheadline.monospacedDigit())
                     .foregroundStyle(Theme.ink)
@@ -2203,17 +2167,12 @@ struct TransactionDetailView: View {
                 }
             }
 
-            LabeledContent("Previous balance") {
-                Text(previousBalanceAmount.map { Money.format($0, currency) } ?? "—")
-                    .monospacedDigit()
-            }
-
-            LabeledContent("New balance") {
+            LabeledContent(account.map { "New balance (\($0.name))" } ?? "New balance") {
                 if let account {
                     let effectiveBal = effectiveAccountBalance(account)
                     if let smsBal = tx.smsBalance, !tx.isCardLimitBalance, abs(effectiveBal - smsBal) >= 0.0005 {
                         VStack(alignment: .trailing, spacing: 2) {
-                            Text("\(account.name) (\(Money.format(effectiveBal, currency)))")
+                            Text(Money.format(effectiveBal, currency))
                                 .monospacedDigit()
                                 .animatedNumber(effectiveBal)
                             Text("SMS: \(Money.format(smsBal, currency))")
@@ -2221,7 +2180,7 @@ struct TransactionDetailView: View {
                                 .foregroundStyle(Theme.secondaryInk)
                         }
                     } else {
-                        Text("\(account.name) (\(Money.format(effectiveBal, currency)))")
+                        Text(Money.format(effectiveBal, currency))
                             .monospacedDigit()
                             .animatedNumber(effectiveBal)
                     }
@@ -2250,16 +2209,10 @@ struct TransactionDetailView: View {
             if let toBal = tx.smsToBalance, let toID = tx.toAccountID, toID != tx.accountID, let destAcc = toAccount {
                 let toEffectiveBal = effectiveAccountBalance(destAcc)
 
-                LabeledContent("To prev. balance") {
-                    let destPrev = max(0, toBal - tx.amount)
-                    Text(Money.format(destPrev, currency))
-                        .monospacedDigit()
-                }
-
-                LabeledContent("To new balance") {
+                LabeledContent("New balance (\(destAcc.name))") {
                     if (!destAcc.kind.isLiability || destAcc.kind == .creditCard) && abs(toEffectiveBal - toBal) >= 0.0005 {
                         VStack(alignment: .trailing, spacing: 2) {
-                            Text("\(destAcc.name) (\(Money.format(toEffectiveBal, currency)))")
+                            Text(Money.format(toEffectiveBal, currency))
                                 .monospacedDigit()
                                 .animatedNumber(toEffectiveBal)
                             Text("SMS: \(Money.format(toBal, currency))")
@@ -2267,7 +2220,7 @@ struct TransactionDetailView: View {
                                 .foregroundStyle(Theme.secondaryInk)
                         }
                     } else {
-                        Text("\(destAcc.name) (\(Money.format(toEffectiveBal, currency)))")
+                        Text(Money.format(toEffectiveBal, currency))
                             .monospacedDigit()
                             .animatedNumber(toEffectiveBal)
                     }
