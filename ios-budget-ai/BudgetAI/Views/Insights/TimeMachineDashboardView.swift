@@ -16,42 +16,43 @@ struct TimeMachineDashboardView: View {
     @AppStorage(Keys.cycleStartDay) private var cycleStartDay = 1
     @AppStorage(Keys.timeMachineMainAccountID) private var mainAccountIDRaw = ""
     @AppStorage(Keys.timeMachineAccountIDs) private var timeMachineAccountIDsRaw = ""
+    @AppStorage(Keys.timeMachineExcludedAccounts) private var excludedAccountsRaw = ""
 
     private let period: ForecastPeriod = .oneMonth
     @State private var selectedDate: Date? = nil
     @State private var pinnedDate: Date? = nil
     @State private var pinnedGroupID: String? = nil
     @State private var selectedGroup: FinancialEventGroup? = nil
+    @State private var showAccountsFilter = false
     @State private var scrubbedComparisonDay: Int? = nil
     @State private var aiInsight: PrimaryForecastInsight? = nil
     @State private var loadingAI = false
 
-    private var selectedAssets: [Account] {
+    private var selectedAccounts: [Account] {
         let _ = mainAccountIDRaw
         let _ = timeMachineAccountIDsRaw
+        let excluded = AppSettings.timeMachineExcludedIDs(from: excludedAccountsRaw)
+        if UserDefaults.standard.string(forKey: Keys.timeMachineExcludedAccounts) != nil {
+            return accounts.filter { !excluded.contains($0.id) }
+        }
         return FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts)
     }
 
     private var finance: Finance {
-        let chosen = selectedAssets
-        if !chosen.isEmpty {
-            return FinancialProjectionEngine.scopedFinance(
-                for: chosen,
-                transactions: transactions,
-                accounts: accounts,
-                budgets: budgets,
-                goals: goals,
-                bills: bills
-            )
-        }
-        return Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
+        let chosen = selectedAccounts
+        return FinancialProjectionEngine.scopedFinance(
+            for: chosen,
+            transactions: transactions,
+            accounts: accounts,
+            budgets: budgets,
+            goals: goals,
+            bills: bills
+        )
     }
 
     private var visaTransactions: [MoneyTransaction] {
-        let chosen = selectedAssets
-        guard !chosen.isEmpty else { return [] }
-        return FinancialProjectionEngine.scopedVisaTransactions(
-            for: chosen,
+        FinancialProjectionEngine.scopedVisaTransactions(
+            for: selectedAccounts,
             transactions: transactions,
             accounts: accounts
         )
@@ -80,7 +81,7 @@ struct TimeMachineDashboardView: View {
 
         ScrollView {
             VStack(spacing: 16) {
-                mainAccountBanner(selectedAssets)
+                mainAccountBanner(selectedAccounts)
                 payCycleBanner(projection)
                 heroSummaryCard(projection)
                 projectionGraphCard(projection, graphGroups: graphGroups)
@@ -103,7 +104,14 @@ struct TimeMachineDashboardView: View {
         .sheet(item: $selectedGroup) { group in
             ProjectionEventGroupSheet(group: group, currency: currency)
         }
-        .task(id: "\(selectedAssets.map(\.id.uuidString).joined(separator: ","))-\(cycleStartDay)-\(transactions.count)-\(bills.count)-\(accounts.count)-\(goals.count)") {
+        .sheet(isPresented: $showAccountsFilter) {
+            TimeMachineAccountsSheet(
+                accounts: accounts,
+                currency: currency,
+                excludedRaw: $excludedAccountsRaw
+            )
+        }
+        .task(id: "\(selectedAccounts.map(\.id.uuidString).joined(separator: ","))-\(excludedAccountsRaw)-\(cycleStartDay)-\(transactions.count)-\(bills.count)-\(accounts.count)-\(goals.count)") {
             aiInsight = nil
             selectedDate = nil
             pinnedDate = nil
@@ -118,49 +126,71 @@ struct TimeMachineDashboardView: View {
         }
     }
 
-    // MARK: Selected Time Machine Assets Header (Configured in Accounts Page)
+    // MARK: Selected Time Machine Accounts Banner + Filter Button
 
     @ViewBuilder
     private func mainAccountBanner(_ chosen: [Account]) -> some View {
-        if !chosen.isEmpty {
-            let primary = chosen[0]
-            let title = chosen.count == 1
-                ? primary.name
-                : chosen.map(\.name).joined(separator: " + ")
-            let subtitle = chosen.count == 1
-                ? "Time Machine asset · Change in Accounts"
-                : "\(chosen.count) Time Machine assets · Change in Accounts"
-            let totalBalance = chosen.reduce(0.0) { $0 + $1.balance }
+        let assetCount = chosen.filter { !$0.kind.isLiability }.count
+        let liabilityCount = chosen.filter { $0.kind.isLiability }.count
+        let totalNetBalance = chosen.reduce(0.0) { $0 + ($1.kind.isLiability ? -$1.netWorthLiabilityAmount : $1.balance) }
+        let title: String = {
+            if chosen.isEmpty { return "No accounts selected" }
+            if chosen.count == accounts.count { return "All Accounts & Liabilities" }
+            if chosen.count == 1 { return chosen[0].name }
+            return chosen.prefix(3).map(\.name).joined(separator: " + ") + (chosen.count > 3 ? " +\(chosen.count - 3)" : "")
+        }()
+        let subtitle: String = {
+            if chosen.isEmpty { return "Tap filter to choose accounts" }
+            var parts: [String] = []
+            if assetCount > 0 { parts.append("\(assetCount) asset\(assetCount == 1 ? "" : "s")") }
+            if liabilityCount > 0 { parts.append("\(liabilityCount) liabilit\(liabilityCount == 1 ? "y" : "ies")") }
+            return parts.joined(separator: " · ")
+        }()
 
-            HStack(spacing: 10) {
-                IconBadge(
-                    symbol: chosen.count == 1 ? primary.kind.symbol : "square.stack.3d.up.fill",
-                    color: Theme.cobalt,
-                    size: 32
-                )
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(Theme.secondaryInk)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                Text(Money.format(totalBalance, currency))
-                    .font(.subheadline.weight(.bold).monospacedDigit())
-                    .foregroundStyle(Theme.ink)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(Theme.track.opacity(0.7), lineWidth: 1)
+        HStack(spacing: 10) {
+            IconBadge(
+                symbol: chosen.count == 1 ? chosen[0].kind.symbol : "square.stack.3d.up.fill",
+                color: Theme.cobalt,
+                size: 32
             )
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(Theme.secondaryInk)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Text(Money.format(totalNetBalance, currency))
+                .font(.subheadline.weight(.bold).monospacedDigit())
+                .foregroundStyle(totalNetBalance < 0 ? Theme.negative : Theme.ink)
+            Button {
+                showAccountsFilter = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.caption2.weight(.semibold))
+                    Text("\(chosen.count)/\(accounts.count)")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                }
+                .foregroundStyle(Theme.cobalt)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Theme.cobaltSoft, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Filter Time Machine accounts")
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Theme.track.opacity(0.7), lineWidth: 1)
+        )
     }
 
     // MARK: Pay Cycle Window Pill
@@ -170,16 +200,16 @@ struct TimeMachineDashboardView: View {
             Image(systemName: "calendar.badge.clock")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.cobalt)
-            Text("This Pay Cycle · Through \(p.horizonEnd.formatted(.dateTime.day().month(.abbreviated)))")
+            Text("This Cycle · Through \(p.horizonEnd.formatted(.dateTime.day().month(.abbreviated)))")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.ink)
             Spacer()
-            Text("Payday \(p.paydayDate.formatted(.dateTime.day().month(.abbreviated)))")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(Theme.positive)
+            Text("\(p.daysUntilPayday)d left")
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .foregroundStyle(Theme.secondaryInk)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(Theme.positive.opacity(0.12), in: Capsule())
+                .background(Theme.track, in: Capsule())
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -301,7 +331,7 @@ struct TimeMachineDashboardView: View {
         let activeLastAmount = lastPt?.cumulativeAmount ?? comp.lastMonthTotalAtSameDay
         let activeDateLabel = (lastPt?.date ?? f.now).formatted(.dateTime.day().month(.abbreviated))
 
-        let accentOrange = Color(hex: 0xFF6B2C)
+        let accentColor = Theme.cobalt
         let mutedGrey = Color.secondary.opacity(0.65)
         let maxCurveVal = max(
             comp.thisMonthPoints.map(\.cumulativeAmount).max() ?? 0,
@@ -315,13 +345,10 @@ struct TimeMachineDashboardView: View {
             : (comp.currentDayNumber > 2 && comp.currentDayNumber < comp.totalDaysInCycle - 1 ? "Today" : "")
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 6) {
-                Image(systemName: "flame.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(accentOrange)
+            HStack(spacing: 8) {
                 Text("Expenses Pace")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(accentOrange)
+                    .font(.headline)
+                    .foregroundStyle(Theme.ink)
                 Spacer()
                 Text(scrubbedComparisonDay != nil ? "Day \(activeDay) · \(activeDateLabel)" : "Day \(comp.currentDayNumber) of \(comp.totalDaysInCycle)")
                     .font(.caption2.weight(.semibold))
@@ -329,23 +356,23 @@ struct TimeMachineDashboardView: View {
             }
 
             Text(comp.headline)
-                .font(.headline.weight(.bold))
-                .foregroundStyle(Theme.ink)
+                .font(.subheadline)
+                .foregroundStyle(Theme.secondaryInk)
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(alignment: .top, spacing: 20) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(accentOrange)
+                            .fill(accentColor)
                             .frame(width: 8, height: 8)
                         Text("This Month")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(accentOrange)
+                            .foregroundStyle(accentColor)
                     }
                     Text(activeThisAmount.map { Money.format($0, currency) } ?? "—")
                         .font(.title2.weight(.bold).monospacedDigit())
-                        .foregroundStyle(activeThisAmount != nil ? accentOrange : Theme.secondaryInk)
+                        .foregroundStyle(activeThisAmount != nil ? accentColor : Theme.secondaryInk)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                 }
@@ -410,14 +437,14 @@ struct TimeMachineDashboardView: View {
                         .interpolationMethod(.catmullRom)
                     }
 
-                    // This Month cumulative curve so far (solid vibrant orange)
+                    // This Month cumulative curve so far (solid cobalt accent)
                     ForEach(comp.thisMonthPoints) { pt in
                         LineMark(
                             x: .value("Day", pt.dayNumber),
                             y: .value("ThisMonth", pt.cumulativeAmount),
                             series: .value("Series", "ThisMonth")
                         )
-                        .foregroundStyle(accentOrange)
+                        .foregroundStyle(accentColor)
                         .lineStyle(StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round))
                         .interpolationMethod(.catmullRom)
                     }
@@ -442,7 +469,7 @@ struct TimeMachineDashboardView: View {
                             y: .value("This", tPt.cumulativeAmount)
                         )
                         .symbolSize(65)
-                        .foregroundStyle(accentOrange)
+                        .foregroundStyle(accentColor)
                     }
                 }
                 .chartXScale(domain: 1...max(2, comp.totalDaysInCycle))
@@ -478,7 +505,7 @@ struct TimeMachineDashboardView: View {
                     if !midLabel.isEmpty {
                         Text(midLabel)
                             .fontWeight(.semibold)
-                            .foregroundStyle(scrubbedComparisonDay != nil ? accentOrange : Theme.secondaryInk)
+                            .foregroundStyle(scrubbedComparisonDay != nil ? accentColor : Theme.secondaryInk)
                         Spacer()
                     }
                     Text(endLabel)
@@ -545,9 +572,9 @@ struct TimeMachineDashboardView: View {
         let yMax = baseMax + ySpan * 0.22
 
         let minChartDate = p.actualPoints.first?.date ?? p.projectedPoints.first?.date ?? p.now
-        let maxChartDate = p.paydayDate > minChartDate
-            ? p.paydayDate
-            : (Calendar.current.date(byAdding: .day, value: 1, to: minChartDate) ?? p.paydayDate)
+        let maxChartDate = p.horizonEnd > minChartDate
+            ? p.horizonEnd
+            : (Calendar.current.date(byAdding: .day, value: 1, to: minChartDate) ?? p.horizonEnd)
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -730,19 +757,6 @@ struct TimeMachineDashboardView: View {
                             .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
                     }
 
-                    // Payday marker just past the end of the projection
-                    RuleMark(x: .value("Payday", p.paydayDate))
-                        .foregroundStyle(Theme.positive.opacity(0.7))
-                        .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-                        .annotation(position: .top, alignment: .trailing) {
-                            Text("Payday")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(Theme.positive)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Theme.card.opacity(0.92), in: Capsule())
-                        }
-
                     // Separate category icons plotted on the projected curve (daily obligations & holidays)
                     ForEach(markerGroups) { grp in
                         let isHighlighted = hoveredGroups.contains(where: { $0.id == grp.id })
@@ -848,7 +862,7 @@ struct TimeMachineDashboardView: View {
                 }
                 .frame(height: 235)
 
-                // Legend distinguishing Actual, Committed, Variable Band, and Payday
+                // Legend distinguishing Actual, Committed, and Variable Band
                 HStack(spacing: 12) {
                     HStack(spacing: 5) {
                         Capsule().fill(Theme.ink).frame(width: 14, height: 3)
@@ -863,10 +877,6 @@ struct TimeMachineDashboardView: View {
                             RoundedRectangle(cornerRadius: 2).fill(Theme.cobalt.opacity(0.25)).frame(width: 12, height: 8)
                             Text("Var. band").font(.caption2).foregroundStyle(Theme.secondaryInk)
                         }
-                    }
-                    HStack(spacing: 5) {
-                        Capsule().fill(Theme.positive).frame(width: 10, height: 3)
-                        Text("Payday").font(.caption2).foregroundStyle(Theme.secondaryInk)
                     }
                     Spacer()
                 }
@@ -1690,5 +1700,91 @@ struct SavingGoalSimulationView: View {
             Text(explanation).font(.caption).foregroundStyle(Theme.secondaryInk).fixedSize(horizontal: false, vertical: true)
         }
         .card(padding: 14)
+    }
+}
+
+private struct TimeMachineAccountsSheet: View {
+    let accounts: [Account]
+    let currency: String
+    @Binding var excludedRaw: String
+    @Environment(\.dismiss) private var dismiss
+
+    private var excludedSet: Set<UUID> {
+        AppSettings.timeMachineExcludedIDs(from: excludedRaw)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                let assets = accounts.filter { !$0.kind.isLiability }
+                let liabilities = accounts.filter { $0.kind.isLiability }
+                if !assets.isEmpty {
+                    Section("Assets") {
+                        ForEach(assets) { account in
+                            accountRow(account)
+                        }
+                    }
+                }
+                if !liabilities.isEmpty {
+                    Section("Loans & liabilities") {
+                        ForEach(liabilities) { account in
+                            accountRow(account)
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .canvasBackground()
+            .navigationTitle("Time Machine Accounts")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(excludedSet.isEmpty ? "Clear all" : "Select all") {
+                        if excludedSet.isEmpty {
+                            excludedRaw = AppSettings.setAllTimeMachineExcluded(accounts)
+                        } else {
+                            excludedRaw = ""
+                        }
+                    }
+                    .foregroundStyle(Theme.cobalt)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func accountRow(_ account: Account) -> some View {
+        let isIncluded = !excludedSet.contains(account.id)
+        let signed = account.kind.isLiability ? -account.netWorthLiabilityAmount : account.balance
+        return Button {
+            excludedRaw = AppSettings.toggleTimeMachineAccount(account.id, in: excludedRaw)
+        } label: {
+            HStack(spacing: 12) {
+                AccountIcon(account: account, size: 34)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(account.name)
+                        .font(.body)
+                        .foregroundStyle(Theme.ink)
+                    Text(account.kind == .loan
+                        ? "Loan · \(Money.format(account.loanMonthlyInstallment, currency))/mo"
+                        : account.kind.title)
+                        .font(.caption)
+                        .foregroundStyle(Theme.secondaryInk)
+                }
+                Spacer()
+                Text(Money.format(signed, currency))
+                    .font(.subheadline.weight(.medium).monospacedDigit())
+                    .foregroundStyle(account.kind.isLiability ? Theme.negative : Theme.secondaryInk)
+                Image(systemName: isIncluded ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isIncluded ? Theme.cobalt : Theme.secondaryInk.opacity(0.45))
+            }
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(Theme.surface)
     }
 }

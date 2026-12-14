@@ -10,43 +10,10 @@ struct NetWorthView: View {
     @Query(sort: \NetWorthSnapshot.day) private var snapshots: [NetWorthSnapshot]
     @AppStorage(Keys.currency) private var currency = "BHD"
     @AppStorage(Keys.netWorthChartExcludedAccounts) private var chartExcludedRaw = ""
-    @AppStorage(Keys.timeMachineMainAccountID) private var timeMachineMainAccountIDRaw = ""
-    @AppStorage(Keys.timeMachineAccountIDs) private var timeMachineAccountIDsRaw = ""
     @State private var editing: Account?
     @State private var showNew = false
     @State private var showChartAccountsPicker = false
     @State private var didOpenInitialAccount = false
-
-    private var effectiveTimeMachineIDs: Set<UUID> {
-        let validIDs = Set(accounts.filter { !$0.kind.isLiability }.map(\.id))
-        let parsed = AppSettings.parseTimeMachineAccountIDs(timeMachineAccountIDsRaw).filter { validIDs.contains($0) }
-        if !parsed.isEmpty { return Set(parsed) }
-        if let legacy = UUID(uuidString: timeMachineMainAccountIDRaw), validIDs.contains(legacy) {
-            return [legacy]
-        }
-        if let fallback = accounts.first(where: { $0.kind == .bank })?.id
-            ?? accounts.first(where: { $0.kind.isLiquid })?.id
-            ?? accounts.first(where: { !$0.kind.isLiability })?.id {
-            return [fallback]
-        }
-        return []
-    }
-
-    private func toggleTimeMachineAsset(_ account: Account) {
-        guard !account.kind.isLiability else { return }
-        var current = AppSettings.parseTimeMachineAccountIDs(timeMachineAccountIDsRaw)
-        if current.isEmpty {
-            current = Array(effectiveTimeMachineIDs)
-        }
-        if let idx = current.firstIndex(of: account.id) {
-            current.remove(at: idx)
-        } else {
-            current.append(account.id)
-        }
-        timeMachineAccountIDsRaw = AppSettings.encodeTimeMachineAccountIDs(current)
-        timeMachineMainAccountIDRaw = current.first?.uuidString ?? ""
-        Ledger.notifyDataChanged()
-    }
 
     private var finance: Finance { Finance(transactions: [], accounts: accounts) }
 
@@ -138,7 +105,6 @@ struct NetWorthView: View {
     private func accountRow(_ account: Account) -> some View {
         let isExcluded = !account.includeInNetWorth
         let isLoanPaid = account.kind == .loan && account.isLoanInstallmentPaidForCurrentCycle()
-        let isInTimeMachine = !account.kind.isLiability && effectiveTimeMachineIDs.contains(account.id)
         return Button { editing = account } label: {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 12) {
@@ -166,26 +132,10 @@ struct NetWorthView: View {
                                 dueBadge(for: account)
                             }
                         }
-                        HStack(spacing: 6) {
-                            Text(isLoanPaid ? "Loan · Paid" : account.kind.title)
-                                .font(.caption)
-                                .foregroundStyle(Theme.secondaryInk)
-                                .lineLimit(1)
-                            if isInTimeMachine {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "clock.arrow.2.circlepath")
-                                        .font(.system(size: 9, weight: .bold))
-                                    Text("Time Machine")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .lineLimit(1)
-                                }
-                                .fixedSize(horizontal: true, vertical: false)
-                                .foregroundStyle(Theme.cobalt)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Theme.cobaltSoft, in: Capsule())
-                            }
-                        }
+                        Text(isLoanPaid ? "Loan · Paid" : account.kind.title)
+                            .font(.caption)
+                            .foregroundStyle(Theme.secondaryInk)
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 8)
                     let signedBalance = account.kind.isLiability ? -account.balance : account.balance
@@ -236,21 +186,6 @@ struct NetWorthView: View {
                 )
             }
             .tint(Theme.cobalt)
-
-            if !account.kind.isLiability {
-                let included = effectiveTimeMachineIDs.contains(account.id)
-                Button {
-                    withAnimation(.snappy) {
-                        toggleTimeMachineAsset(account)
-                    }
-                } label: {
-                    Label(
-                        included ? "Remove TM" : "Time Machine",
-                        systemImage: included ? "clock.badge.xmark" : "clock.arrow.2.circlepath"
-                    )
-                }
-                .tint(Color(hex: 0x6D4AE0))
-            }
         }
         .swipeActions {
             Button(role: .destructive) {
@@ -323,8 +258,6 @@ struct AccountEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Query(sort: \Account.createdAt) private var allAccounts: [Account]
     @AppStorage(Keys.currency) private var currency = "BHD"
-    @AppStorage(Keys.timeMachineMainAccountID) private var timeMachineMainAccountIDRaw = ""
-    @AppStorage(Keys.timeMachineAccountIDs) private var timeMachineAccountIDsRaw = ""
     @State private var name = ""
     @State private var kind: AccountKind = .bank
     @State private var institution = ""
@@ -338,7 +271,6 @@ struct AccountEditor: View {
     @State private var smsMatch = ""
     @State private var iban = ""
     @State private var includeInNetWorth = true
-    @State private var isTimeMachineMain = false
     @State private var paymentDueReminder = false
     @State private var paymentDueDate = Calendar.current.date(byAdding: .day, value: 14, to: .now) ?? .now
     @State private var reminderDaysBefore = 3
@@ -440,16 +372,6 @@ struct AccountEditor: View {
                         }
                     }
                     Toggle("Include in net worth", isOn: $includeInNetWorth)
-                    if !kind.isLiability {
-                        Toggle(isOn: $isTimeMachineMain) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Include in Time Machine")
-                                Text("Use this asset in FALAK Time Machine forecasts")
-                                    .font(.caption2)
-                                    .foregroundStyle(Theme.secondaryInk)
-                            }
-                        }
-                    }
                 } header: {
                     if kind == .creditCard {
                         Text("Visa Card Balance")
@@ -577,12 +499,6 @@ struct AccountEditor: View {
                 smsMatch = account.smsMatch
                 iban = account.iban
                 includeInNetWorth = account.includeInNetWorth
-                let selectedIDs = AppSettings.parseTimeMachineAccountIDs(timeMachineAccountIDsRaw)
-                if !selectedIDs.isEmpty {
-                    isTimeMachineMain = selectedIDs.contains(account.id)
-                } else {
-                    isTimeMachineMain = (account.id.uuidString == timeMachineMainAccountIDRaw)
-                }
                 paymentDueReminder = account.paymentDueReminder
                 paymentDueDate = account.paymentDueDate
                 reminderDaysBefore = account.paymentReminderDaysBefore
@@ -636,19 +552,6 @@ struct AccountEditor: View {
         target.paymentDueReminder = kind.isLiability && paymentDueReminder
         target.paymentDueDate = paymentDueDate
         target.paymentReminderDaysBefore = reminderDaysBefore
-        var tmIDs = AppSettings.parseTimeMachineAccountIDs(timeMachineAccountIDsRaw)
-        if tmIDs.isEmpty, let legacy = UUID(uuidString: timeMachineMainAccountIDRaw) {
-            tmIDs = [legacy]
-        }
-        if !target.kind.isLiability && isTimeMachineMain {
-            if !tmIDs.contains(target.id) {
-                tmIDs.append(target.id)
-            }
-        } else {
-            tmIDs.removeAll { $0 == target.id }
-        }
-        timeMachineAccountIDsRaw = AppSettings.encodeTimeMachineAccountIDs(tmIDs)
-        timeMachineMainAccountIDRaw = tmIDs.first?.uuidString ?? ""
         let trimmedMatch = target.smsMatch.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedIBAN = target.iban.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedMatch.isEmpty || !trimmedIBAN.isEmpty {

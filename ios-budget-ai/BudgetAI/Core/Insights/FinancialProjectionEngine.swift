@@ -391,26 +391,29 @@ enum FinancialProjectionEngine {
 
     // MARK: 0. Asset Scoping & Category/Time Event Grouping
 
-    /// Resolves all non-liability asset accounts selected for FALAK Time Machine
-    /// using `AppSettings.timeMachineAccountIDs`, falling back to the primary bank/liquid account.
+    /// Resolves all accounts (assets, loans, and credit cards) selected for FALAK Time Machine
+    /// using the Accounts-style exclusion filter (`Keys.timeMachineExcludedAccounts`), with backward
+    /// compatibility for legacy `AppSettings.timeMachineAccountIDs`. Defaults to all accounts.
     static func resolveTimeMachineAccounts(from accounts: [Account]) -> [Account] {
+        if let rawExcluded = UserDefaults.standard.string(forKey: Keys.timeMachineExcludedAccounts) {
+            let excluded = AppSettings.timeMachineExcludedIDs(from: rawExcluded)
+            return accounts.filter { !excluded.contains($0.id) }
+        }
         let chosenIDs = AppSettings.timeMachineAccountIDs
         if !chosenIDs.isEmpty {
-            let byID = Dictionary(uniqueKeysWithValues: accounts.filter { !$0.kind.isLiability }.map { ($0.id, $0) })
+            let byID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
             let matched = chosenIDs.compactMap { byID[$0] }
             if !matched.isEmpty {
                 return matched
             }
         }
-        if let fallback = accounts.first(where: { $0.kind == .bank }) ?? accounts.first(where: { $0.kind.isLiquid }) ?? accounts.first(where: { !$0.kind.isLiability }) {
-            return [fallback]
-        }
-        return []
+        return accounts
     }
 
-    /// Resolves the primary account for FALAK Time Machine (`resolveTimeMachineAccounts(from:).first`).
+    /// Resolves the primary asset account for FALAK Time Machine (`resolveTimeMachineAccounts(from:)`).
     static func resolveMainAccount(from accounts: [Account]) -> Account? {
-        resolveTimeMachineAccounts(from: accounts).first
+        let selected = resolveTimeMachineAccounts(from: accounts)
+        return selected.first(where: { !$0.kind.isLiability }) ?? selected.first
     }
 
     /// Builds a `Finance` snapshot scoped strictly to a single chosen account and its transactions,
@@ -425,8 +428,19 @@ enum FinancialProjectionEngine {
         now: Date = .now,
         sharedExpenseOverlay: SharedExpenseOverlay? = nil
     ) -> Finance {
-        scopedFinance(
-            for: [account],
+        let linkedLoans = accounts.filter {
+            $0.kind == .loan && ($0.loanAutoDeductAccountID == account.id || $0.loanAutoDeductAccountID == nil)
+        }
+        let linkedCards = accounts.filter {
+            $0.kind == .creditCard && ($0.loanAutoDeductAccountID == account.id || $0.loanAutoDeductAccountID == nil)
+        }
+        var combined = [account]
+        var seen: Set<UUID> = [account.id]
+        for extra in (linkedLoans + linkedCards) where seen.insert(extra.id).inserted {
+            combined.append(extra)
+        }
+        return scopedFinance(
+            for: combined,
             transactions: transactions,
             accounts: accounts,
             budgets: budgets,
@@ -437,8 +451,8 @@ enum FinancialProjectionEngine {
         )
     }
 
-    /// Builds a `Finance` snapshot scoped to multiple selected asset accounts and their transactions,
-    /// plus any loans, Visa cards, bills, and savings goals tied to those accounts.
+    /// Builds a `Finance` snapshot scoped strictly to the selected accounts (assets, loans, and credit cards)
+    /// and their transactions, bills, and savings goals.
     static func scopedFinance(
         for selectedAccounts: [Account],
         transactions: [MoneyTransaction],
@@ -458,17 +472,7 @@ enum FinancialProjectionEngine {
             (tx.accountID.map(selectedIDs.contains) == true)
                 || (tx.toAccountID.map(selectedIDs.contains) == true)
         }
-        let linkedLoans = accounts.filter {
-            $0.kind == .loan && (($0.loanAutoDeductAccountID.map(selectedIDs.contains) == true) || ($0.loanAutoDeductAccountID == nil && isPrimaryIncluded))
-        }
-        let linkedCards = accounts.filter {
-            $0.kind == .creditCard && (($0.loanAutoDeductAccountID.map(selectedIDs.contains) == true) || ($0.loanAutoDeductAccountID == nil && isPrimaryIncluded))
-        }
-        var seenIDs: Set<UUID> = selectedIDs
-        var scopedAccounts: [Account] = selectedAccounts
-        for extra in (linkedLoans + linkedCards) where seenIDs.insert(extra.id).inserted {
-            scopedAccounts.append(extra)
-        }
+        let scopedAccounts = selectedAccounts
 
         let txByID = Dictionary(uniqueKeysWithValues: transactions.map { ($0.id, $0) })
         let scopedBills = bills.filter { bill in
@@ -505,22 +509,22 @@ enum FinancialProjectionEngine {
         transactions: [MoneyTransaction],
         accounts: [Account]
     ) -> [MoneyTransaction] {
-        scopedVisaTransactions(for: [account], transactions: transactions, accounts: accounts)
+        let cardIDs = Set(accounts.filter {
+            $0.kind == .creditCard && ($0.loanAutoDeductAccountID == account.id || $0.loanAutoDeductAccountID == nil)
+        }.map(\.id))
+        guard !cardIDs.isEmpty else { return [] }
+        return transactions.filter { tx in
+            !tx.isPending && tx.isSpending && tx.accountID.map(cardIDs.contains) == true
+        }
     }
 
-    /// Extracts approved spending transactions placed on Visa / credit cards linked to `selectedAccounts`.
+    /// Extracts approved spending transactions placed on selected Visa / credit card accounts.
     static func scopedVisaTransactions(
         for selectedAccounts: [Account],
         transactions: [MoneyTransaction],
         accounts: [Account]
     ) -> [MoneyTransaction] {
-        let selectedIDs = Set(selectedAccounts.map(\.id))
-        let primaryLiquidID = accounts.first(where: { $0.kind == .bank })?.id
-            ?? accounts.first(where: { $0.kind.isLiquid })?.id
-        let isPrimaryIncluded = primaryLiquidID.map { selectedIDs.contains($0) } ?? false
-        let cardIDs = Set(accounts.filter {
-            $0.kind == .creditCard && (($0.loanAutoDeductAccountID.map(selectedIDs.contains) == true) || ($0.loanAutoDeductAccountID == nil && isPrimaryIncluded))
-        }.map(\.id))
+        let cardIDs = Set(selectedAccounts.filter { $0.kind == .creditCard }.map(\.id))
         guard !cardIDs.isEmpty else { return [] }
         return transactions.filter { tx in
             !tx.isPending && tx.isSpending && tx.accountID.map(cardIDs.contains) == true

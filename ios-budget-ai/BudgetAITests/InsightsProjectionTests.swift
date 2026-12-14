@@ -689,4 +689,48 @@ struct InsightsProjectionTests {
         #expect(comp.lastMonthAfterTodayPoints.first?.dayNumber == 20)
         #expect(comp.lastMonthAfterTodayPoints.last?.dayNumber == 30)
     }
+
+    @Test func timeMachineAccountFilterIncludesAssetsAndLoansLiabilities() {
+        let bank = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 1000.0)
+        let card = Account(name: "Visa", kind: .creditCard, institution: "BisB", balance: 150.0)
+        let loan = Account(name: "Car Loan", kind: .loan, institution: "BisB", balance: 2000.0)
+        loan.loanMonthlyInstallment = 120.0
+        let allAccounts = [bank, card, loan]
+
+        let prevExcluded = UserDefaults.standard.string(forKey: Keys.timeMachineExcludedAccounts)
+        let prevIDs = UserDefaults.standard.string(forKey: Keys.timeMachineAccountIDs)
+        let prevMain = UserDefaults.standard.string(forKey: Keys.timeMachineMainAccountID)
+        defer {
+            UserDefaults.standard.set(prevExcluded, forKey: Keys.timeMachineExcludedAccounts)
+            UserDefaults.standard.set(prevIDs, forKey: Keys.timeMachineAccountIDs)
+            UserDefaults.standard.set(prevMain, forKey: Keys.timeMachineMainAccountID)
+        }
+
+        // Default (empty exclusion filter): all assets + loans + credit cards are included
+        UserDefaults.standard.set("", forKey: Keys.timeMachineExcludedAccounts)
+        let resolvedAll = FinancialProjectionEngine.resolveTimeMachineAccounts(from: allAccounts)
+        #expect(resolvedAll.count == 3)
+        #expect(resolvedAll.contains(where: { $0.id == loan.id }))
+        #expect(resolvedAll.contains(where: { $0.id == card.id }))
+
+        // Toggling off the loan excludes only that loan from scoped Finance
+        let afterToggle = AppSettings.toggleTimeMachineAccount(loan.id, in: "")
+        UserDefaults.standard.set(afterToggle, forKey: Keys.timeMachineExcludedAccounts)
+        let resolvedFiltered = FinancialProjectionEngine.resolveTimeMachineAccounts(from: allAccounts)
+        #expect(resolvedFiltered.count == 2)
+        #expect(!resolvedFiltered.contains(where: { $0.id == loan.id }))
+
+        let scoped = FinancialProjectionEngine.scopedFinance(
+            for: resolvedFiltered,
+            transactions: [],
+            accounts: allAccounts,
+            budgets: [],
+            goals: [],
+            bills: [],
+            sharedExpenseOverlay: .empty
+        )
+        #expect(!scoped.accounts.contains(where: { $0.id == loan.id }))
+        #expect(scoped.accounts.contains(where: { $0.id == card.id }))
+        #expect(scoped.accounts.contains(where: { $0.id == bank.id }))
+    }
 }

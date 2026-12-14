@@ -23,6 +23,7 @@ enum Keys {
     static let sharedExpenseIntelligenceEnabled = "sharedExpenseIntelligenceEnabled"
     static let timeMachineMainAccountID = "timeMachineMainAccountID"
     static let timeMachineAccountIDs = "timeMachineAccountIDs"
+    static let timeMachineExcludedAccounts = "timeMachineExcludedAccounts"
 }
 
 enum AppSettings {
@@ -68,6 +69,25 @@ enum AppSettings {
         let unique = ids.filter { seen.insert($0).inserted }
         UserDefaults.standard.set(unique.map(\.uuidString).joined(separator: ","), forKey: Keys.timeMachineAccountIDs)
         UserDefaults.standard.set(unique.first?.uuidString ?? "", forKey: Keys.timeMachineMainAccountID)
+        UserDefaults.standard.removeObject(forKey: Keys.timeMachineExcludedAccounts)
+    }
+
+    static func timeMachineExcludedIDs(from raw: String) -> Set<UUID> {
+        Set(raw.split(separator: ",").compactMap { UUID(uuidString: String($0).trimmingCharacters(in: .whitespacesAndNewlines)) })
+    }
+
+    static func toggleTimeMachineAccount(_ id: UUID, in raw: String) -> String {
+        var set = timeMachineExcludedIDs(from: raw)
+        if set.contains(id) {
+            set.remove(id)
+        } else {
+            set.insert(id)
+        }
+        return set.map(\.uuidString).sorted().joined(separator: ",")
+    }
+
+    static func setAllTimeMachineExcluded(_ accounts: [Account]) -> String {
+        accounts.map(\.id.uuidString).sorted().joined(separator: ",")
     }
 }
 
