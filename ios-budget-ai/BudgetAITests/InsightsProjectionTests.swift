@@ -455,7 +455,7 @@ struct InsightsProjectionTests {
         unpaidLoan.paymentDueDate = cal.date(from: DateComponents(year: 2026, month: 12, day: 20))!
 
         let paidBill = Bill(name: "Rent", amount: 150.0, category: .bills, nextDueDate: cal.date(from: DateComponents(year: 2026, month: 12, day: 17))!, frequency: .monthly, isSubscription: false)
-        paidBill.lastPaidDate = cal.date(from: DateComponents(year: 2026, month: 11, day: 29))! // paid this cycle
+        paidBill.lastPaidAt = cal.date(from: DateComponents(year: 2026, month: 11, day: 29))! // paid this cycle
 
         let unpaidBill = Bill(name: "Electricity", amount: 30.0, category: .bills, nextDueDate: cal.date(from: DateComponents(year: 2026, month: 12, day: 19))!, frequency: .monthly, isSubscription: false)
 
