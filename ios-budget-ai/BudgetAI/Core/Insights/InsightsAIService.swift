@@ -545,7 +545,7 @@ enum WishlistPriceMonitor {
     @MainActor
     @discardableResult
     static func checkDailyPricesIfNeeded(
-        wishlistStore: WishlistStore = .shared,
+        wishlistStore: WishlistStore? = nil,
         currency: String = AppSettings.currency,
         force: Bool = false,
         notifyOnDrop: Bool = true,
@@ -553,7 +553,8 @@ enum WishlistPriceMonitor {
         now: Date = Date(),
         fetcher: ((WishlistItem, String) async -> Double?)? = nil
     ) async -> Int {
-        guard !wishlistStore.items.isEmpty else { return 0 }
+        let store = wishlistStore ?? WishlistStore.shared
+        guard !store.items.isEmpty else { return 0 }
         guard !isChecking else { return 0 }
         guard force || isDailyCheckDue(now: now, defaults: defaults) else { return 0 }
 
@@ -562,7 +563,7 @@ enum WishlistPriceMonitor {
 
         defaults.set(now.timeIntervalSince1970, forKey: lastCheckKey)
 
-        let trackedItems = wishlistStore.items
+        let trackedItems = store.items
         var dropCount = 0
         var anyChange = false
 
@@ -577,7 +578,7 @@ enum WishlistPriceMonitor {
             guard let livePrice, livePrice > 0 else { continue }
 
             if livePrice < item.currentPrice - 0.005 {
-                if let drop = wishlistStore.recordPriceDrop(itemID: item.id, newPrice: livePrice, at: now) {
+                if let drop = store.recordPriceDrop(itemID: item.id, newPrice: livePrice, at: now) {
                     dropCount += 1
                     anyChange = true
                     if notifyOnDrop {
@@ -591,7 +592,7 @@ enum WishlistPriceMonitor {
                     }
                 }
             } else if livePrice > item.currentPrice + 0.005 {
-                if let inc = wishlistStore.recordPriceIncrease(itemID: item.id, newPrice: livePrice, at: now) {
+                if let inc = store.recordPriceIncrease(itemID: item.id, newPrice: livePrice, at: now) {
                     anyChange = true
                     if notifyOnDrop {
                         let diff = Money.format(inc.newPrice - inc.oldPrice, currency)
@@ -618,12 +619,13 @@ enum WishlistPriceMonitor {
     @discardableResult
     static func checkSafeToSpendNotifications(
         finance: Finance,
-        wishlistStore: WishlistStore = .shared,
+        wishlistStore: WishlistStore? = nil,
         currency: String = AppSettings.currency,
         notify: Bool = true,
         defaults: UserDefaults = .standard
     ) async -> Int {
-        let items = wishlistStore.items
+        let store = wishlistStore ?? WishlistStore.shared
+        let items = store.items
         var stateMap = (defaults.dictionary(forKey: safeToSpendNotifiedKey) as? [String: String]) ?? [:]
         guard !items.isEmpty else {
             if !stateMap.isEmpty {

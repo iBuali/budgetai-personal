@@ -809,11 +809,9 @@ enum FinancialProjectionEngine {
                 if hasUserSchedule {
                     let upcoming = acc.upcomingDueDates(count: 2, from: now, calendar: cal)
                     deductionDates = upcoming.first(where: { $0 >= today && $0 <= horizonEnd }).map { [$0] } ?? []
-                } else if let explicitDue = acc.paymentDueDate.map({ cal.startOfDay(for: $0) }),
-                          explicitDue >= today, explicitDue <= horizonEnd {
-                    deductionDates = [explicitDue]
                 } else {
-                    deductionDates = [horizonEnd]
+                    let explicitDue = cal.startOfDay(for: acc.paymentDueDate)
+                    deductionDates = (explicitDue >= today && explicitDue <= horizonEnd) ? [explicitDue] : [horizonEnd]
                 }
             } else {
                 if hasUserSchedule {
