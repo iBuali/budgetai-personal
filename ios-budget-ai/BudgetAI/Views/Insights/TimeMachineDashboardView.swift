@@ -17,11 +17,12 @@ struct TimeMachineDashboardView: View {
     @AppStorage(Keys.timeMachineMainAccountID) private var mainAccountIDRaw = ""
     @AppStorage(Keys.timeMachineAccountIDs) private var timeMachineAccountIDsRaw = ""
 
-    @State private var period: ForecastPeriod = .oneMonth
+    private let period: ForecastPeriod = .oneMonth
     @State private var selectedDate: Date? = nil
     @State private var pinnedDate: Date? = nil
     @State private var pinnedGroupID: String? = nil
     @State private var selectedGroup: FinancialEventGroup? = nil
+    @State private var scrubbedComparisonDay: Int? = nil
     @State private var aiInsight: PrimaryForecastInsight? = nil
     @State private var loadingAI = false
 
@@ -80,9 +81,10 @@ struct TimeMachineDashboardView: View {
         ScrollView {
             VStack(spacing: 16) {
                 mainAccountBanner(selectedAssets)
-                periodPicker
+                payCycleBanner(projection)
                 heroSummaryCard(projection)
                 projectionGraphCard(projection, graphGroups: graphGroups)
+                expenseComparisonCard(f, visaTransactions: visaTransactions)
                 falakInsightCard(activeInsight, projection: projection)
                 simulationsSection
                 upcomingEventsCard(projection, eventGroups: listGroups)
@@ -101,7 +103,7 @@ struct TimeMachineDashboardView: View {
         .sheet(item: $selectedGroup) { group in
             ProjectionEventGroupSheet(group: group, currency: currency)
         }
-        .task(id: "\(period.rawValue)-\(selectedAssets.map(\.id.uuidString).joined(separator: ","))-\(cycleStartDay)-\(transactions.count)-\(bills.count)-\(accounts.count)-\(goals.count)") {
+        .task(id: "\(selectedAssets.map(\.id.uuidString).joined(separator: ","))-\(cycleStartDay)-\(transactions.count)-\(bills.count)-\(accounts.count)-\(goals.count)") {
             aiInsight = nil
             selectedDate = nil
             pinnedDate = nil
@@ -114,7 +116,6 @@ struct TimeMachineDashboardView: View {
                 loadingAI = false
             }
         }
-        .sensoryFeedback(.selection, trigger: period)
     }
 
     // MARK: Selected Time Machine Assets Header (Configured in Accounts Page)
@@ -162,28 +163,49 @@ struct TimeMachineDashboardView: View {
         }
     }
 
-    // MARK: Period Selector
+    // MARK: Pay Cycle Window Pill
 
-    private var periodPicker: some View {
-        Picker("Forecast Period", selection: $period) {
-            ForEach(ForecastPeriod.allCases) { p in
-                Text(p.title).tag(p)
-            }
+    private func payCycleBanner(_ p: FinancialProjectionResult) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "calendar.badge.clock")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.cobalt)
+            Text("This Pay Cycle · Through \(p.horizonEnd.formatted(.dateTime.day().month(.abbreviated)))")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.ink)
+            Spacer()
+            Text("Payday \(p.paydayDate.formatted(.dateTime.day().month(.abbreviated)))")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Theme.positive)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Theme.positive.opacity(0.12), in: Capsule())
         }
-        .pickerStyle(.segmented)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Theme.track.opacity(0.7), lineWidth: 1)
+        )
     }
 
-    // MARK: Hero Summary
+    // MARK: Hero Summary ("Will I make it to payday?")
 
     private func heroSummaryCard(_ p: FinancialProjectionResult) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(p.period == .oneMonth
-                     ? "Projected to \(p.horizonEnd.formatted(.dateTime.day().month(.abbreviated)))"
-                     : "Projected in \(p.period.title)")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(Theme.secondaryInk)
+        let statusTint = statusColor(p.payCycleStatus)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("Will I make it to payday?")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
                 Spacer()
+                Text(p.payCycleStatus.title)
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(statusTint.opacity(0.14), in: Capsule())
+                    .foregroundStyle(statusTint)
                 Text(p.uncertainty.title)
                     .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 8)
@@ -192,33 +214,277 @@ struct TimeMachineDashboardView: View {
                     .foregroundStyle(Theme.secondaryInk)
             }
 
-            Text(Money.format(p.projectedEndBalance, currency))
-                .font(.system(size: 32, weight: .bold).monospacedDigit())
-                .foregroundStyle(p.projectedEndBalance < 0 ? Theme.negative : Theme.ink)
-                .animatedNumber(p.projectedEndBalance)
+            HStack(alignment: .firstTextBaseline, spacing: 16) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Projected on \(p.horizonEnd.formatted(.dateTime.day().month(.abbreviated)))")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryInk)
+                    Text(Money.format(p.projectedEndBalance, currency))
+                        .font(.system(size: 30, weight: .bold).monospacedDigit())
+                        .foregroundStyle(p.projectedEndBalance < 0 ? Theme.negative : Theme.ink)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .animatedNumber(p.projectedEndBalance)
+                }
 
-            HStack(spacing: 12) {
-                Label(
-                    Money.format(p.netChange, currency, signed: true),
-                    systemImage: p.netChange >= 0 ? "arrow.up.right" : "arrow.down.right"
-                )
-                .font(.subheadline.weight(.semibold).monospacedDigit())
-                .foregroundStyle(p.netChange >= 0 ? Theme.positive : Theme.negative)
+                Spacer(minLength: 8)
 
-                Text("·")
-                    .foregroundStyle(Theme.secondaryInk)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("Safe to spend / day")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryInk)
+                    Text(Money.format(p.safeToSpendPerDay, currency))
+                        .font(.title3.weight(.bold).monospacedDigit())
+                        .foregroundStyle(statusTint)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    Text("\(p.daysUntilPayday)d until payday")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Theme.secondaryInk)
+                }
+            }
 
-                Text("Now \(Money.format(p.startingBalance, currency))")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(Theme.secondaryInk)
+            if let rDate = p.runwayDate, let daysBefore = p.daysBeforePaydayWhenRunsOut {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.negative)
+                    Text(daysBefore > 0
+                         ? "Runs out on \(rDate.formatted(.dateTime.day().month(.abbreviated))), \(daysBefore) day\(daysBefore == 1 ? "" : "s") before payday"
+                         : "Runs out on \(rDate.formatted(.dateTime.day().month(.abbreviated))) (payday eve)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.negative)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.negative.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             Divider()
 
             HStack(spacing: 12) {
-                miniStat("Est. Income/mo", value: Money.format(p.expectedMonthlyIncome, currency), color: Theme.positive)
-                miniStat("Est. Outflow/mo", value: Money.format(p.expectedMonthlyExpenses, currency), color: Theme.ink)
-                miniStat("Lowest Point", value: Money.format(p.lowestBalance, currency), color: p.lowestBalance < 0 ? Theme.negative : Theme.cobalt)
+                miniStat("Current Amount", value: Money.format(p.startingBalance, currency), color: Theme.ink)
+                miniStat("Committed Left", value: Money.format(-p.committedOutflowsInWindow, currency, signed: p.committedOutflowsInWindow > 0), color: Theme.negative)
+                miniStat(
+                    "Variable Range",
+                    value: p.hasVariableBand
+                        ? "\(Money.format(p.bandLowEndBalance, currency))–\(Money.format(p.bandHighEndBalance, currency))"
+                        : "Low data",
+                    color: p.hasVariableBand ? Theme.cobalt : Theme.secondaryInk
+                )
+            }
+        }
+        .card()
+    }
+
+    private func statusColor(_ status: PayCycleStatus) -> Color {
+        switch status {
+        case .onTrack: return Theme.positive
+        case .tight: return Theme.warning
+        case .short: return Theme.negative
+        }
+    }
+
+    // MARK: This Month vs Last Month Expenses Comparison Graph
+
+    private func expenseComparisonCard(_ f: Finance, visaTransactions: [MoneyTransaction]) -> some View {
+        let comp = FinancialProjectionEngine.monthlyExpenseComparison(
+            finance: f,
+            visaTransactions: visaTransactions,
+            currency: currency
+        )
+        let activeDay = min(comp.totalDaysInCycle, max(1, scrubbedComparisonDay ?? comp.currentDayNumber))
+        let thisPt = comp.thisMonthPoints.first(where: { $0.dayNumber == activeDay })
+        let lastPt = comp.allLastMonthPoints.first(where: { $0.dayNumber == activeDay })
+        let activeThisAmount = thisPt?.cumulativeAmount
+        let activeLastAmount = lastPt?.cumulativeAmount ?? comp.lastMonthTotalAtSameDay
+        let activeDateLabel = (lastPt?.date ?? f.now).formatted(.dateTime.day().month(.abbreviated))
+
+        let accentOrange = Color(hex: 0xFF6B2C)
+        let mutedGrey = Color.secondary.opacity(0.65)
+        let maxCurveVal = max(
+            comp.thisMonthPoints.map(\.cumulativeAmount).max() ?? 0,
+            comp.allLastMonthPoints.map(\.cumulativeAmount).max() ?? 0
+        )
+        let yTop = max(maxCurveVal * 1.12, 10)
+        let startLabel = comp.cycleStartDate.formatted(.dateTime.day().month(.abbreviated))
+        let endLabel = comp.cycleEndDate.formatted(.dateTime.day().month(.abbreviated))
+        let midLabel = scrubbedComparisonDay != nil
+            ? activeDateLabel
+            : (comp.currentDayNumber > 2 && comp.currentDayNumber < comp.totalDaysInCycle - 1 ? "Today" : "")
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "flame.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(accentOrange)
+                Text("Expenses Pace")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(accentOrange)
+                Spacer()
+                Text(scrubbedComparisonDay != nil ? "Day \(activeDay) · \(activeDateLabel)" : "Day \(comp.currentDayNumber) of \(comp.totalDaysInCycle)")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.secondaryInk)
+            }
+
+            Text(comp.headline)
+                .font(.headline.weight(.bold))
+                .foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(accentOrange)
+                            .frame(width: 8, height: 8)
+                        Text("This Month")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accentOrange)
+                    }
+                    Text(activeThisAmount.map { Money.format($0, currency) } ?? "—")
+                        .font(.title2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(activeThisAmount != nil ? accentOrange : Theme.secondaryInk)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(mutedGrey)
+                            .frame(width: 8, height: 8)
+                        Text("Last Month")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.secondaryInk)
+                    }
+                    Text(Money.format(activeLastAmount, currency))
+                        .font(.title2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if !comp.hasAnyData {
+                Text("Start recording or importing expenses to compare your monthly spending curve against last cycle.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryInk)
+                    .padding(.vertical, 16)
+            } else {
+                Chart {
+                    // Subtle dotted X-axis baseline markers
+                    ForEach(1...comp.totalDaysInCycle, id: \.self) { d in
+                        PointMark(
+                            x: .value("Day", d),
+                            y: .value("Base", 0)
+                        )
+                        .symbolSize(d == 1 || d == activeDay || d == comp.totalDaysInCycle ? 14 : 6)
+                        .foregroundStyle(Color.secondary.opacity(d == activeDay ? 0.6 : 0.25))
+                    }
+
+                    // Last Month cumulative curve up to current/scrubbed point (solid grey)
+                    ForEach(comp.lastMonthUpToTodayPoints) { pt in
+                        LineMark(
+                            x: .value("Day", pt.dayNumber),
+                            y: .value("LastMonth", pt.cumulativeAmount),
+                            series: .value("Series", "LastMonthSolid")
+                        )
+                        .foregroundStyle(mutedGrey)
+                        .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                        .interpolationMethod(.catmullRom)
+                    }
+
+                    // Remainder of Last Month after today (dashed dimmer grey)
+                    ForEach(comp.lastMonthAfterTodayPoints) { pt in
+                        LineMark(
+                            x: .value("Day", pt.dayNumber),
+                            y: .value("LastMonthTail", pt.cumulativeAmount),
+                            series: .value("Series", "LastMonthTail")
+                        )
+                        .foregroundStyle(Color.secondary.opacity(0.35))
+                        .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, dash: [4, 3]))
+                        .interpolationMethod(.catmullRom)
+                    }
+
+                    // This Month cumulative curve so far (solid vibrant orange)
+                    ForEach(comp.thisMonthPoints) { pt in
+                        LineMark(
+                            x: .value("Day", pt.dayNumber),
+                            y: .value("ThisMonth", pt.cumulativeAmount),
+                            series: .value("Series", "ThisMonth")
+                        )
+                        .foregroundStyle(accentOrange)
+                        .lineStyle(StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round))
+                        .interpolationMethod(.catmullRom)
+                    }
+
+                    // Vertical reference line + dots at Today (or scrubbed day)
+                    RuleMark(x: .value("Marker", activeDay))
+                        .foregroundStyle(Color.secondary.opacity(0.4))
+                        .lineStyle(StrokeStyle(lineWidth: 1.4))
+
+                    if let lPt = lastPt {
+                        PointMark(
+                            x: .value("Marker", activeDay),
+                            y: .value("Last", lPt.cumulativeAmount)
+                        )
+                        .symbolSize(55)
+                        .foregroundStyle(Color.secondary)
+                    }
+
+                    if let tPt = thisPt {
+                        PointMark(
+                            x: .value("Marker", activeDay),
+                            y: .value("This", tPt.cumulativeAmount)
+                        )
+                        .symbolSize(65)
+                        .foregroundStyle(accentOrange)
+                    }
+                }
+                .chartXScale(domain: 1...max(2, comp.totalDaysInCycle))
+                .chartYScale(domain: 0...yTop)
+                .chartYAxis(.hidden)
+                .chartXAxis(.hidden)
+                .chartOverlay { proxy in
+                    GeometryReader { geo in
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        guard let plotAnchor = proxy.plotFrame else { return }
+                                        let plotFrame = geo[plotAnchor]
+                                        let relX = value.location.x - plotFrame.origin.x
+                                        guard relX >= 0, relX <= plotFrame.width,
+                                              let dayFloat: Double = proxy.value(atX: relX) else { return }
+                                        let snapped = min(comp.totalDaysInCycle, max(1, Int(dayFloat.rounded())))
+                                        scrubbedComparisonDay = snapped
+                                    }
+                                    .onEnded { _ in
+                                        scrubbedComparisonDay = nil
+                                    }
+                            )
+                    }
+                }
+                .frame(height: 155)
+
+                HStack {
+                    Text(startLabel)
+                    Spacer()
+                    if !midLabel.isEmpty {
+                        Text(midLabel)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(scrubbedComparisonDay != nil ? accentOrange : Theme.secondaryInk)
+                        Spacer()
+                    }
+                    Text(endLabel)
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(Theme.secondaryInk)
             }
         }
         .card()
@@ -268,6 +534,21 @@ struct TimeMachineDashboardView: View {
         }()
         let hoveredPrimary = hoveredGroups.first
 
+        let allPoints = p.actualPoints + p.projectedPoints
+        let rawYMin = allPoints.flatMap { [$0.balance, $0.bandLow, $0.bandHigh] }.min() ?? 0
+        let rawYMax = allPoints.flatMap { [$0.balance, $0.bandLow, $0.bandHigh] }.max() ?? 100
+        let includeZero = rawYMin <= 0 || rawYMin < (rawYMax * 0.25)
+        let baseMin = includeZero ? min(0, rawYMin) : rawYMin
+        let baseMax = max(rawYMax, baseMin + 1)
+        let ySpan = baseMax - baseMin
+        let yMin = baseMin - ySpan * 0.08
+        let yMax = baseMax + ySpan * 0.22
+
+        let minChartDate = p.actualPoints.first?.date ?? p.projectedPoints.first?.date ?? p.now
+        let maxChartDate = p.paydayDate > minChartDate
+            ? p.paydayDate
+            : (Calendar.current.date(byAdding: .day, value: 1, to: minChartDate) ?? p.paydayDate)
+
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -293,7 +574,7 @@ struct TimeMachineDashboardView: View {
                             .font(.caption)
                             .foregroundStyle(Theme.cobalt)
                     } else {
-                        Text("Tap an icon to view details, or drag across chart")
+                        Text("Drag across chart to inspect · Tap icon for obligations")
                             .font(.caption)
                             .foregroundStyle(Theme.secondaryInk)
                     }
@@ -393,39 +674,76 @@ struct TimeMachineDashboardView: View {
                         .interpolationMethod(.catmullRom)
                     }
 
-                    // Projected balance area + dashed line
-                    ForEach(p.projectedPoints) { pt in
-                        AreaMark(
-                            x: .value("Date", pt.date),
-                            y: .value("Balance", pt.balance)
-                        )
-                        .foregroundStyle(
-                            LinearGradient(
-                                colors: [Theme.cobalt.opacity(0.22), Theme.cobalt.opacity(0.01)],
-                                startPoint: .top,
-                                endPoint: .bottom
+                    // Shaded variable spending band (25th-75th percentile, weekday-aware) when sufficient history exists
+                    if p.hasVariableBand {
+                        ForEach(p.projectedPoints) { pt in
+                            AreaMark(
+                                x: .value("Date", pt.date),
+                                yStart: .value("BandLow", pt.bandLow),
+                                yEnd: .value("BandHigh", pt.bandHigh)
                             )
-                        )
-                        .interpolationMethod(.catmullRom)
+                            .foregroundStyle(Theme.cobalt.opacity(0.14))
+                            .interpolationMethod(.catmullRom)
+
+                            LineMark(
+                                x: .value("Date", pt.date),
+                                y: .value("ExpectedVariable", pt.expectedWithVariable),
+                                series: .value("Series", "ExpectedVariable")
+                            )
+                            .foregroundStyle(Theme.cobalt.opacity(0.5))
+                            .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [2, 3]))
+                            .interpolationMethod(.catmullRom)
+                        }
+                    }
+
+                    // Committed projected balance area + dashed line
+                    ForEach(p.projectedPoints) { pt in
+                        if !p.hasVariableBand {
+                            AreaMark(
+                                x: .value("Date", pt.date),
+                                y: .value("Balance", pt.balance)
+                            )
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: [Theme.cobalt.opacity(0.20), Theme.cobalt.opacity(0.01)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .interpolationMethod(.catmullRom)
+                        }
 
                         LineMark(
                             x: .value("Date", pt.date),
                             y: .value("Balance", pt.balance),
-                            series: .value("Series", "Projected")
+                            series: .value("Series", "Committed")
                         )
-                        .foregroundStyle(p.lowestBalance < 0 ? Theme.warning : Theme.cobalt)
+                        .foregroundStyle(p.lowestBalance < 0 ? Theme.negative : (p.payCycleStatus == .tight ? Theme.warning : Theme.cobalt))
                         .lineStyle(StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
                         .interpolationMethod(.catmullRom)
                     }
 
-                    // Zero line when balance dips near or below zero
-                    if p.lowestBalance <= 0 {
+                    // Visible zero line scaled to the cycle
+                    if yMin <= 0 {
                         RuleMark(y: .value("Zero", 0))
-                            .foregroundStyle(Theme.negative.opacity(0.5))
+                            .foregroundStyle(Theme.negative.opacity(0.55))
                             .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
                     }
 
-                    // Separate category icons plotted on the projected curve (daily for 1M, weekly for 3M/6M/1Y)
+                    // Payday marker just past the end of the projection
+                    RuleMark(x: .value("Payday", p.paydayDate))
+                        .foregroundStyle(Theme.positive.opacity(0.7))
+                        .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                        .annotation(position: .top, alignment: .trailing) {
+                            Text("Payday")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(Theme.positive)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Theme.card.opacity(0.92), in: Capsule())
+                        }
+
+                    // Separate category icons plotted on the projected curve (daily obligations & holidays)
                     ForEach(markerGroups) { grp in
                         let isHighlighted = hoveredGroups.contains(where: { $0.id == grp.id })
                         if let nearest = p.projectedPoints.min(by: { abs($0.date.timeIntervalSince(grp.bucketDate)) < abs($1.date.timeIntervalSince(grp.bucketDate)) }) {
@@ -453,62 +771,69 @@ struct TimeMachineDashboardView: View {
 
                     if let pt = scrubbedPoint {
                         RuleMark(x: .value("Selected", pt.date))
-                            .foregroundStyle(Theme.cobalt.opacity(0.45))
-                            .lineStyle(StrokeStyle(lineWidth: 1.2))
+                            .foregroundStyle(Theme.cobalt.opacity(0.55))
+                            .lineStyle(StrokeStyle(lineWidth: 1.4))
+                            .annotation(
+                                position: .top,
+                                spacing: 4,
+                                overflowResolution: .init(x: .fit(to: .chart), y: .disabled)
+                            ) {
+                                scrubTooltipView(for: pt, projection: p, hoveredGroups: hoveredGroups)
+                            }
                         PointMark(x: .value("Selected", pt.date), y: .value("Balance", pt.balance))
-                            .symbolSize(70)
+                            .symbolSize(75)
                             .foregroundStyle(Theme.cobalt)
                     }
                 }
-                .chartXSelection(value: $selectedDate)
+                .chartXScale(domain: minChartDate...maxChartDate)
+                .chartYScale(domain: yMin...yMax)
                 .chartOverlay { proxy in
                     GeometryReader { geo in
                         Color.clear
                             .contentShape(Rectangle())
-                            .simultaneousGesture(
-                                SpatialTapGesture()
-                                    .onEnded { value in
-                                        guard let plotAnchor = proxy.plotFrame else {
-                                            pinnedGroupID = nil
-                                            pinnedDate = nil
-                                            selectedDate = nil
-                                            return
-                                        }
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        guard let plotAnchor = proxy.plotFrame else { return }
                                         let plotFrame = geo[plotAnchor]
-                                        let tapX = value.location.x - plotFrame.origin.x
-                                        let tapY = value.location.y - plotFrame.origin.y
+                                        let relX = value.location.x - plotFrame.origin.x
+                                        guard relX >= 0, relX <= plotFrame.width,
+                                              let draggedDate: Date = proxy.value(atX: relX) else { return }
+                                        pinnedGroupID = nil
+                                        pinnedDate = nil
+                                        selectedDate = draggedDate
+                                    }
+                                    .onEnded { value in
+                                        let travel = hypot(value.translation.width, value.translation.height)
+                                        if travel < 12, let plotAnchor = proxy.plotFrame {
+                                            let plotFrame = geo[plotAnchor]
+                                            let tapX = value.location.x - plotFrame.origin.x
+                                            let tapY = value.location.y - plotFrame.origin.y
 
-                                        var bestMatch: (group: FinancialEventGroup, distance: CGFloat)? = nil
-                                        for grp in markerGroups {
-                                            guard let nearest = p.projectedPoints.min(by: {
-                                                abs($0.date.timeIntervalSince(grp.bucketDate)) < abs($1.date.timeIntervalSince(grp.bucketDate))
-                                            }),
-                                            let pos = proxy.position(for: (x: grp.bucketDate, y: nearest.balance)) else {
-                                                continue
+                                            var bestMatch: (group: FinancialEventGroup, distance: CGFloat)? = nil
+                                            for grp in markerGroups {
+                                                guard let nearest = p.projectedPoints.min(by: {
+                                                    abs($0.date.timeIntervalSince(grp.bucketDate)) < abs($1.date.timeIntervalSince(grp.bucketDate))
+                                                }),
+                                                let pos = proxy.position(for: (x: grp.bucketDate, y: nearest.balance)) else {
+                                                    continue
+                                                }
+                                                let dist = hypot(tapX - pos.x, tapY - pos.y)
+                                                if dist <= 30, bestMatch == nil || dist < bestMatch!.distance {
+                                                    bestMatch = (grp, dist)
+                                                }
                                             }
-                                            let dist = hypot(tapX - pos.x, tapY - pos.y)
-                                            if dist <= 30, bestMatch == nil || dist < bestMatch!.distance {
-                                                bestMatch = (grp, dist)
+
+                                            if let hit = bestMatch?.group {
+                                                pinnedGroupID = hit.id
+                                                pinnedDate = hit.bucketDate
+                                                selectedDate = nil
+                                                return
                                             }
                                         }
-
-                                        if let hit = bestMatch?.group {
-                                            pinnedGroupID = hit.id
-                                            pinnedDate = hit.bucketDate
-                                            selectedDate = nil
-                                        } else {
-                                            pinnedGroupID = nil
-                                            pinnedDate = nil
-                                            selectedDate = nil
-                                        }
+                                        selectedDate = nil
                                     }
                             )
-                    }
-                }
-                .onChange(of: selectedDate) { _, newValue in
-                    if newValue != nil {
-                        pinnedGroupID = nil
-                        pinnedDate = nil
                     }
                 }
                 .chartYAxis {
@@ -521,29 +846,68 @@ struct TimeMachineDashboardView: View {
                         }
                     }
                 }
-                .frame(height: 220)
-                .animation(.snappy(duration: 0.28), value: period)
+                .frame(height: 235)
 
-                // Legend distinguishing Actual vs Projected
-                HStack(spacing: 16) {
-                    HStack(spacing: 6) {
-                        Capsule().fill(Theme.ink).frame(width: 16, height: 3)
+                // Legend distinguishing Actual, Committed, Variable Band, and Payday
+                HStack(spacing: 12) {
+                    HStack(spacing: 5) {
+                        Capsule().fill(Theme.ink).frame(width: 14, height: 3)
                         Text("Actual").font(.caption2).foregroundStyle(Theme.secondaryInk)
                     }
-                    HStack(spacing: 6) {
-                        Capsule().fill(Theme.cobalt).frame(width: 16, height: 3)
-                        Text("Projected").font(.caption2).foregroundStyle(Theme.secondaryInk)
+                    HStack(spacing: 5) {
+                        Capsule().fill(Theme.cobalt).frame(width: 14, height: 3)
+                        Text("Committed").font(.caption2).foregroundStyle(Theme.secondaryInk)
+                    }
+                    if p.hasVariableBand {
+                        HStack(spacing: 5) {
+                            RoundedRectangle(cornerRadius: 2).fill(Theme.cobalt.opacity(0.25)).frame(width: 12, height: 8)
+                            Text("Var. band").font(.caption2).foregroundStyle(Theme.secondaryInk)
+                        }
+                    }
+                    HStack(spacing: 5) {
+                        Capsule().fill(Theme.positive).frame(width: 10, height: 3)
+                        Text("Payday").font(.caption2).foregroundStyle(Theme.secondaryInk)
                     }
                     Spacer()
-                    if !markerGroups.isEmpty {
-                        Text("\(graphGroups.count) markers · \(p.period == .oneMonth ? "Daily" : "Weekly")")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(Theme.secondaryInk)
-                    }
                 }
             }
         }
         .card()
+    }
+
+    private func scrubTooltipView(
+        for pt: ProjectionTimelinePoint,
+        projection p: FinancialProjectionResult,
+        hoveredGroups: [FinancialEventGroup]
+    ) -> some View {
+        let dayItems = hoveredGroups.flatMap(\.events).prefix(2)
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(pt.date.formatted(.dateTime.month(.abbreviated).day()))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Theme.secondaryInk)
+            Text(Money.format(pt.balance, currency))
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundStyle(pt.balance < 0 ? Theme.negative : Theme.ink)
+            if p.hasVariableBand && !pt.isActual && abs(pt.bandHigh - pt.bandLow) > 0.01 {
+                Text("Var: \(Money.format(pt.bandLow, currency))–\(Money.format(pt.bandHigh, currency))")
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Theme.cobalt)
+            }
+            ForEach(Array(dayItems)) { ev in
+                Text("\(ev.title): \(Money.format(ev.signedImpact, currency, signed: true))")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Theme.negative)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Theme.track, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
     }
 
     // MARK: FALAK Insight Primary Card
@@ -658,7 +1022,7 @@ struct TimeMachineDashboardView: View {
                     Text("Upcoming Financial Events")
                         .font(.headline)
                         .foregroundStyle(Theme.ink)
-                    Text(period == .oneMonth ? "All bill categories grouped per day" : "All bill categories grouped per week")
+                    Text("Remaining obligations grouped per day")
                         .font(.caption2)
                         .foregroundStyle(Theme.secondaryInk)
                 }

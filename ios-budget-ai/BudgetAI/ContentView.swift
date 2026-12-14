@@ -68,16 +68,27 @@ final class AppState {
             }
         }
 
-        let activeDrops = WishlistStore.shared.priceDropEvents.filter {
+        let activeDrops = (WishlistStore.shared.priceDropEvents + WishlistStore.shared.priceIncreaseEvents).filter {
             !FinancialAlertStateStore.shared.isDismissed($0.id) &&
             !FinancialAlertStateStore.shared.isRead($0.id)
         }
         for drop in activeDrops {
-            parts.append("wishlist-drop-\(drop.id)")
+            parts.append("wishlist-change-\(drop.id)")
         }
 
         let sig = parts.joined(separator: "|")
         hasUnreadAlerts = !sig.isEmpty && sig != notificationsReadSignature
+
+        if !WishlistStore.shared.items.isEmpty {
+            let txs = (try? context.fetch(FetchDescriptor<MoneyTransaction>())) ?? []
+            let gls = (try? context.fetch(FetchDescriptor<SavingsGoal>())) ?? []
+            let buds = budgets
+            let f = Finance(transactions: txs, accounts: accounts, budgets: buds, goals: gls, bills: bills)
+            let cur = AppSettings.currency
+            Task { @MainActor in
+                _ = await WishlistPriceMonitor.checkSafeToSpendNotifications(finance: f, currency: cur)
+            }
+        }
     }
 
     func openTransactions(filter: TxFilter) {

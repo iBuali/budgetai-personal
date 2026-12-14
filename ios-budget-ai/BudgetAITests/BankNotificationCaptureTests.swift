@@ -894,4 +894,51 @@ struct BankNotificationCaptureTests {
         #expect(cal.component(.hour, from: updatedTx.date) == 14)
         #expect(cal.component(.minute, from: updatedTx.date) == 12)
     }
+
+    @Test func shortcutsFastBackgroundModeProcessesSMSAndNotificationsDeterministically() async throws {
+        let context = makeCleanContext()
+
+        let bisb = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 856.631)
+        bisb.iban = "BH85BIBB00200001693876"
+        bisb.smsMatch = "3876"
+        context.insert(bisb)
+        try? context.save()
+
+        let notifInput = TransactionCaptureInput(
+            source: .bankNotification,
+            title: "BenefitPay",
+            body: """
+            FAWRI+ Payment - BD 1.75 was credited to:tood one mart
+            From IBAN: BH85BIBB******3876
+            TO IBAN: BH89ALSA******0000
+            Tel: +97335172088
+            Reference no: 6374808110-BP17964867185NPJ
+            Credited on: 05/12/2026 19:05
+            """,
+            sourceAppIdentifier: "bh.benefit.benefitpay",
+            forceApprove: true,
+            autoCaptureLocation: false,
+            fastBackgroundMode: true
+        )
+        let notifOutcome = await SMSImporter.importCapture(notifInput, context: context)
+        let notifTx = try #require(notifOutcome.transaction)
+        #expect(notifTx.accountID == bisb.id)
+        #expect(!notifTx.isIncome)
+        #expect(notifTx.merchant.lowercased().contains("tood one mart"))
+
+        let smsOutcome = await SMSImporter.importText(
+            "Fawri+ payment BHD1.750, ref: BIB103KBN000JYL5 was credited to IBAN ending 0000 on 2026/12/05 19:05. Balance BHD854.881. Tel: 17515151",
+            context: context,
+            forceApprove: true,
+            autoCaptureLocation: true,
+            source: .sms,
+            fastBackgroundMode: true
+        )
+        let mergedTx = try #require(smsOutcome.transaction)
+        #expect(mergedTx.id == notifTx.id)
+        #expect(smsOutcome.enrichedExisting)
+
+        let allTxs = (try? context.fetch(FetchDescriptor<MoneyTransaction>())) ?? []
+        #expect(allTxs.count == 1)
+    }
 }

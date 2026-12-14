@@ -373,6 +373,7 @@ struct TransactionCaptureInput: Hashable, Sendable {
     var latitude: Double?
     var longitude: Double?
     var autoCaptureLocation: Bool
+    var fastBackgroundMode: Bool
 
     init(
         source: TxSource,
@@ -387,7 +388,8 @@ struct TransactionCaptureInput: Hashable, Sendable {
         location: String? = nil,
         latitude: Double? = nil,
         longitude: Double? = nil,
-        autoCaptureLocation: Bool = false
+        autoCaptureLocation: Bool = false,
+        fastBackgroundMode: Bool = false
     ) {
         self.source = source
         self.title = title
@@ -402,6 +404,7 @@ struct TransactionCaptureInput: Hashable, Sendable {
         self.latitude = latitude
         self.longitude = longitude
         self.autoCaptureLocation = autoCaptureLocation
+        self.fastBackgroundMode = fastBackgroundMode
     }
 
     /// Combines notification title + body cleanly for the shared `SMSParser` when `title` adds useful context.

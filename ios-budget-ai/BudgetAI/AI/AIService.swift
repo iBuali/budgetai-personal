@@ -57,7 +57,7 @@ enum AIService {
 
     // MARK: SMS parsing
 
-    static func parseSMS(_ text: String, sender: String? = nil, context: ModelContext? = nil) async throws -> ParsedSMS? {
+    static func parseSMS(_ text: String, sender: String? = nil, context: ModelContext? = nil, timeoutInterval: TimeInterval = 45) async throws -> ParsedSMS? {
         let normalized = SMSParser.normalizeText(text)
         if SMSParser.nonTransactionReason(normalized) != nil { return nil }
 
@@ -118,7 +118,7 @@ enum AIService {
         5. Distinguish the transaction amount from the reported account balance (availableBalance).
         category must be one of these keys: \(names).\(learnedSection)
         """
-        let reply = try await client.generate(system: system, turns: [GeminiTurn(isUser: true, text: normalized)], schema: schema, temperature: 0.1)
+        let reply = try await client.generate(system: system, turns: [GeminiTurn(isUser: true, text: normalized)], schema: schema, temperature: 0.1, timeoutInterval: timeoutInterval)
         let obj = try GeminiClient.decodeObject(reply)
         guard (obj["isTransaction"] as? Bool) == true, let amount = (obj["amount"] as? NSNumber)?.doubleValue, amount > 0 else { return nil }
 
@@ -385,7 +385,8 @@ enum SMSImporter {
             longitude: input.longitude,
             autoCaptureLocation: input.autoCaptureLocation,
             source: input.source,
-            captureInput: input
+            captureInput: input,
+            fastBackgroundMode: input.fastBackgroundMode
         )
     }
 
@@ -403,7 +404,8 @@ enum SMSImporter {
         longitude: Double? = nil,
         autoCaptureLocation: Bool = false,
         source: TxSource = .sms,
-        captureInput: TransactionCaptureInput? = nil
+        captureInput: TransactionCaptureInput? = nil,
+        fastBackgroundMode: Bool = false
     ) async -> SMSImportOutcome {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return SMSImportOutcome(message: "The message was empty.") }
@@ -422,7 +424,8 @@ enum SMSImporter {
                 latitude: latitude,
                 longitude: longitude,
                 autoCaptureLocation: autoCaptureLocation,
-                source: source
+                source: source,
+                fastBackgroundMode: fastBackgroundMode
             )
         }
 
@@ -438,7 +441,8 @@ enum SMSImporter {
             longitude: longitude,
             autoCaptureLocation: autoCaptureLocation,
             source: source,
-            captureInput: captureInput
+            captureInput: captureInput,
+            fastBackgroundMode: fastBackgroundMode
         )
     }
 
@@ -453,7 +457,8 @@ enum SMSImporter {
         latitude: Double? = nil,
         longitude: Double? = nil,
         autoCaptureLocation: Bool = false,
-        source: TxSource = .sms
+        source: TxSource = .sms,
+        fastBackgroundMode: Bool = false
     ) async -> SMSImportOutcome {
         var imported: [MoneyTransaction] = []
         var anyAI = false
@@ -475,7 +480,8 @@ enum SMSImporter {
                 latitude: latitude,
                 longitude: longitude,
                 autoCaptureLocation: autoCaptureLocation,
-                source: source
+                source: source,
+                fastBackgroundMode: fastBackgroundMode
             )
             if let tx = single.transaction {
                 if !imported.contains(where: { $0.id == tx.id }) {
@@ -526,7 +532,8 @@ enum SMSImporter {
         longitude: Double? = nil,
         autoCaptureLocation: Bool = false,
         source: TxSource = .sms,
-        captureInput: TransactionCaptureInput? = nil
+        captureInput: TransactionCaptureInput? = nil,
+        fastBackgroundMode: Bool = false
     ) async -> SMSImportOutcome {
         if let reason = SMSParser.nonTransactionReason(trimmed) {
             return SMSImportOutcome(message: reason)
@@ -544,11 +551,14 @@ enum SMSImporter {
         var usedAI = false
 
         // 2. Use AI only as a fallback when deterministic parsing is nil or uncertain (bounded to 1.5s to avoid Shortcuts watchdog timeouts)
-        if (deterministic == nil || deterministic?.requiresReview == true) && GeminiAccount.isConfigured {
+        let shouldRunFallbackAI = GeminiAccount.isConfigured
+            && (fastBackgroundMode ? (deterministic == nil) : (deterministic == nil || deterministic?.requiresReview == true))
+        if shouldRunFallbackAI {
+            let aiTimeout = fastBackgroundMode ? 1.5 : 3.0
             do {
                 let aiParsed: ParsedSMS? = try await withThrowingTaskGroup(of: ParsedSMS?.self) { group in
                     group.addTask {
-                        try await AIService.parseSMS(trimmed, sender: effectiveSender, context: context)
+                        try await AIService.parseSMS(trimmed, sender: effectiveSender, context: context, timeoutInterval: aiTimeout)
                     }
                     group.addTask {
                         try await Task.sleep(nanoseconds: 1_500_000_000)
@@ -811,7 +821,8 @@ enum SMSImporter {
             longitude: longitude,
             rawSMS: trimmed,
             merchant: p.merchant,
-            autoCaptureGPS: autoCaptureLocation
+            autoCaptureGPS: autoCaptureLocation,
+            fastBackgroundMode: fastBackgroundMode
         )
 
         let activeCaptureInput = captureInput ?? TransactionCaptureInput(
@@ -1112,7 +1123,7 @@ enum SMSImporter {
                 || looksLikeGenericCredit
                 || looksLikeGenericDebit
             if needsAICheck {
-                if !p.isIncome && !isGenericTransferLabel && GeminiAccount.isConfigured {
+                if !fastBackgroundMode && !p.isIncome && !isGenericTransferLabel && GeminiAccount.isConfigured {
                     if let aiCats = try? await AIService.categorize(merchants: [p.merchant]),
                        let aiCat = aiCats[p.merchant],
                        aiCat != .other, !aiCat.isTransferCategory, !aiCat.isIncomeCategory {
@@ -1372,7 +1383,7 @@ enum SMSImporter {
         let result = Ledger.add(tx, context: context)
         // If not matched to an existing bill and not already flagged by app data or rejected,
         // ask AI whether the merchant name is a recurring bill or subscription.
-        if !tx.isPending && !tx.isIncome && !tx.isTransfer && tx.billID == nil && tx.billReviewStatusRaw.isEmpty,
+        if !fastBackgroundMode && !tx.isPending && !tx.isIncome && !tx.isTransfer && tx.billID == nil && tx.billReviewStatusRaw.isEmpty,
            !isGenericSMSMerchant(tx.merchant), GeminiAccount.isConfigured {
             let signal = SubscriptionMatchingEngine.extractSignal(from: tx, currency: code)
             if !SubscriptionLearningStore.shared.isRejected(signal: signal) {
@@ -1383,7 +1394,7 @@ enum SMSImporter {
             }
         }
         // Independent, safely disableable AI Shared Expense Intelligence observer (read-only on original tx).
-        if AppSettings.sharedExpenseIntelligenceEnabled && !tx.isPending {
+        if !fastBackgroundMode && AppSettings.sharedExpenseIntelligenceEnabled && !tx.isPending {
             _ = await SharedExpenseIntelligenceService.shared.analyzeNewTransaction(tx, context: context, currency: code)
         }
         let typeLabel = p.transactionType.title

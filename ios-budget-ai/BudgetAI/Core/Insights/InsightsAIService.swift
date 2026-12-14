@@ -21,28 +21,36 @@ enum InsightsAIService {
         var fetchedTitle: String? = nil
         var fetchedImage: String? = nil
         var fetchedPrice: Double? = nil
+        var fetchedCurrency: String? = nil
+        var pageSnippet = ""
         var sourceNote = "Manual entry"
 
-        // 1. If input looks like a URL, fetch real OpenGraph / JSON-LD metadata safely
+        // 1. If input looks like a URL, fetch real OpenGraph / JSON-LD / HTML metadata safely
         if let url = normalizedURL(from: trimmed) {
             var request = URLRequest(url: url)
-            request.timeoutInterval = 8
-            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile", forHTTPHeaderField: "User-Agent")
+            request.timeoutInterval = 10
+            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+            request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+            request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
 
             if let (data, response) = try? await URLSession.shared.data(for: request),
                let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode),
-               let html = String(data: data.prefix(200_000), encoding: .utf8) ?? String(data: data.prefix(200_000), encoding: .isoLatin1) {
+               let html = String(data: data.prefix(600_000), encoding: .utf8) ?? String(data: data.prefix(600_000), encoding: .isoLatin1) {
                 fetchedTitle = extractMetaContent(in: html, keys: ["og:title", "twitter:title"]) ?? extractHTMLTitle(in: html)
                 fetchedImage = extractMetaContent(in: html, keys: ["og:image", "twitter:image"])
                 if let img = fetchedImage, img.hasPrefix("//") {
                     fetchedImage = "https:" + img
                 }
-                fetchedPrice = extractPriceFromHTML(in: html)
-                sourceNote = "Detected from product link"
+                if let extracted = extractPriceAndCurrencyFromHTML(in: html) {
+                    fetchedCurrency = extracted.currencyCode
+                    fetchedPrice = convertPriceToTargetCurrency(extracted.price, from: extracted.currencyCode, to: currency)
+                }
+                pageSnippet = stripHTMLTags(in: html).prefix(2400).description
+                sourceNote = fetchedPrice != nil ? "Actual price detected from link" : "Detected from product link"
             }
         }
 
-        // 2. If Gemini is configured, refine clean product name, category, and estimate only when clearly known
+        // 2. If Gemini is configured, refine clean product name, category, and fallback price from page content
         if GeminiAccount.isConfigured, let client = try? GeminiAccount.client() {
             let categories = SpendCategory.expenseCases.map(\.rawValue)
             let schema: [String: Any] = [
@@ -55,15 +63,25 @@ enum InsightsAIService {
                 ],
                 "required": ["category"]
             ]
+            let fetchedDesc: String = {
+                guard let fetchedPrice else { return "none" }
+                if let fc = fetchedCurrency, fc.caseInsensitiveCompare(currency) != .orderedSame {
+                    return "\(String(format: "%.3f", fetchedPrice)) \(currency) (converted from \(fc))"
+                }
+                return "\(String(format: "%.3f", fetchedPrice)) \(currency)"
+            }()
             let prompt = """
-            Extract clean product details for a personal wishlist in currency \(currency).
+            Extract clean product details for a personal wishlist in target currency \(currency).
             Input: \(trimmed)
             Fetched page title: \(fetchedTitle ?? "none")
-            Fetched page price: \(fetchedPrice.map { String(format: "%.3f", $0) } ?? "none")
+            Fetched page price: \(fetchedDesc)
             Fetched page image: \(fetchedImage ?? "none")
+            Fetched page text excerpt:
+            \(pageSnippet.isEmpty ? "none" : pageSnippet)
             RULES:
-            - Never invent a fake price if you are not reasonably confident; return null for estimatedPrice if unknown.
-            - If fetched page price is present, prefer it unless clearly wrong.
+            - Never invent a fake price if no live selling price is present; return null for estimatedPrice if unknown.
+            - If Fetched page price is provided, return it (in \(currency)) unless clearly invalid (e.g. shipping fee).
+            - If Fetched page price is none but the page text shows a live price (in another currency or \(currency)), convert it accurately into \(currency) and return it in estimatedPrice.
             - Return a short clean product title in cleanName.
             - Keep fetched page image URL if present; otherwise return null for imageURL.
             """
@@ -82,7 +100,9 @@ enum InsightsAIService {
                     price: resolvedPrice,
                     imageURL: resolvedImage,
                     categoryRaw: aiCat,
-                    sourceNote: fetchedPrice != nil ? "Detected from link & AI" : (resolvedPrice != nil ? "Estimated by AI (verify price)" : "Name & category detected by AI")
+                    sourceNote: fetchedPrice != nil
+                        ? "Actual price detected from product link"
+                        : (resolvedPrice != nil ? "Price detected from link & AI" : "Name & category detected by AI")
                 )
             }
         }
@@ -212,15 +232,23 @@ enum InsightsAIService {
            let url = normalizedURL(from: urlStr) {
             var request = URLRequest(url: url)
             request.timeoutInterval = 10
-            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile", forHTTPHeaderField: "User-Agent")
+            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+            request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+            request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
 
             if let (data, response) = try? await URLSession.shared.data(for: request),
                let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode),
-               let html = String(data: data.prefix(200_000), encoding: .utf8) ?? String(data: data.prefix(200_000), encoding: .isoLatin1) {
+               let html = String(data: data.prefix(600_000), encoding: .utf8) ?? String(data: data.prefix(600_000), encoding: .isoLatin1) {
                 fetchedTitle = extractMetaContent(in: html, keys: ["og:title", "twitter:title"]) ?? extractHTMLTitle(in: html)
-                fetchedPrice = extractPriceFromHTML(in: html)
-                pageSnippet = stripHTMLTags(in: html).prefix(1800).description
+                if let extracted = extractPriceAndCurrencyFromHTML(in: html) {
+                    fetchedPrice = convertPriceToTargetCurrency(extracted.price, from: extracted.currencyCode, to: currency)
+                }
+                pageSnippet = stripHTMLTags(in: html).prefix(2400).description
             }
+        }
+
+        if let fetchedPrice, fetchedPrice > 0 {
+            return fetchedPrice
         }
 
         if GeminiAccount.isConfigured, let client = try? GeminiAccount.client() {
@@ -313,19 +341,176 @@ enum InsightsAIService {
         return val.isEmpty ? nil : val
     }
 
-    private static func extractPriceFromHTML(in html: String) -> Double? {
-        if let metaPrice = extractMetaContent(in: html, keys: ["product:price:amount", "og:price:amount"]),
-           let parsed = Money.parse(metaPrice), parsed > 0 {
-            return parsed
+    static func extractPriceFromHTML(in html: String) -> Double? {
+        extractPriceAndCurrencyFromHTML(in: html)?.price
+    }
+
+    static func extractPriceAndCurrencyFromHTML(in html: String) -> (price: Double, currencyCode: String?)? {
+        // 1. Structured JSON-LD Product / Offer blocks
+        if let ldPattern = try? NSRegularExpression(pattern: #"(?is)<script[^>]+type=["']application/ld\+json["'][^>]*>(.*?)</script>"#) {
+            let matches = ldPattern.matches(in: html, range: NSRange(html.startIndex..., in: html))
+            for m in matches {
+                guard let r = Range(m.range(at: 1), in: html),
+                      let data = String(html[r]).trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data),
+                      let found = findPriceInJSONLD(obj) else {
+                    continue
+                }
+                return found
+            }
         }
-        let jsonLDPattern = #"(?i)"price"\s*:\s*"?([0-9][0-9,]*(?:\.[0-9]{1,3})?)"?"#
-        if let regex = try? NSRegularExpression(pattern: jsonLDPattern),
-           let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-           let r = Range(match.range(at: 1), in: html),
-           let parsed = Money.parse(String(html[r])), parsed > 0 {
-            return parsed
+
+        // 2. OpenGraph / product meta tags
+        let metaCurrency = normalizeCurrencyCode(
+            extractMetaContent(in: html, keys: ["product:price:currency", "og:price:currency"])
+        )
+        for key in ["product:price:amount", "og:price:amount", "twitter:data1"] {
+            if let metaVal = extractMetaContent(in: html, keys: [key]) {
+                let numericOnly = metaVal.replacingOccurrences(of: #"[^0-9.,]"#, with: "", options: .regularExpression)
+                if let parsed = Money.parse(numericOnly), parsed > 0 {
+                    let cur = metaCurrency ?? normalizeCurrencyCode(metaVal)
+                    return (parsed, cur)
+                }
+            }
+        }
+
+        // 3. Microdata itemprop="price" & itemprop="priceCurrency"
+        let itemCurrency = normalizeCurrencyCode(
+            extractFirstRegexGroup(in: html, pattern: #"(?is)itemprop=["']priceCurrency["'][^>]*(?:content=["']([^"']+)["']|>([^<]+)<)"#)
+        )
+        let itempropPatterns = [
+            #"(?is)itemprop=["']price["'][^>]*content=["']([0-9][0-9,]*(?:\.[0-9]{1,3})?)["']"#,
+            #"(?is)content=["']([0-9][0-9,]*(?:\.[0-9]{1,3})?)["'][^>]*itemprop=["']price["']"#,
+            #"(?is)itemprop=["']price["'][^>]*>\s*(?:BHD|BD|SAR|AED|KWD|QAR|OMR|USD|EUR|GBP|[$€£])?\s*([0-9][0-9,]*(?:\.[0-9]{1,3})?)"#
+        ]
+        for pat in itempropPatterns {
+            if let raw = extractFirstRegexGroup(in: html, pattern: pat),
+               let parsed = Money.parse(raw), parsed > 0 {
+                return (parsed, itemCurrency ?? metaCurrency)
+            }
+        }
+
+        // 4. Amazon / retail price selectors (priceAmount, a-offscreen / priceToPay, a-price-whole + a-price-fraction)
+        if let amazonWhole = extractFirstRegexGroup(in: html, pattern: #"(?is)class=["'][^"']*a-price-whole[^"']*["'][^>]*>\s*([0-9][0-9,]*)"#),
+           let wholeVal = Money.parse(amazonWhole.replacingOccurrences(of: ".", with: "")) {
+            let frac = extractFirstRegexGroup(in: html, pattern: #"(?is)class=["'][^"']*a-price-fraction[^"']*["'][^>]*>\s*([0-9]{1,3})"#)
+            let composed = frac.map { "\(Int(wholeVal)).\($0)" } ?? "\(Int(wholeVal))"
+            if let parsed = Money.parse(composed), parsed > 0 {
+                let amazonSymbol = extractFirstRegexGroup(in: html, pattern: #"(?is)class=["'][^"']*a-price-symbol[^"']*["'][^>]*>\s*([^<\s]+)"#)
+                return (parsed, normalizeCurrencyCode(amazonSymbol) ?? metaCurrency)
+            }
+        }
+
+        let retailJsonPatterns = [
+            #"(?i)"priceAmount"\s*:\s*"?([0-9][0-9,]*(?:\.[0-9]{1,3})?)"?"#,
+            #"(?i)"final_price"\s*:\s*"?([0-9][0-9,]*(?:\.[0-9]{1,3})?)"?"#,
+            #"(?i)data-price-amount=["']([0-9][0-9,]*(?:\.[0-9]{1,3})?)["']"#
+        ]
+        for pat in retailJsonPatterns {
+            if let raw = extractFirstRegexGroup(in: html, pattern: pat),
+               let parsed = Money.parse(raw), parsed > 0 {
+                return (parsed, metaCurrency)
+            }
+        }
+
+        // 5. Fallback scan of JSON "price" fields (skip zero-value shipping prices)
+        if let regex = try? NSRegularExpression(pattern: #"(?i)"price"\s*:\s*"?([0-9][0-9,]*(?:\.[0-9]{1,3})?)"?"#) {
+            for m in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+                guard let r = Range(m.range(at: 1), in: html),
+                      let parsed = Money.parse(String(html[r])), parsed > 0 else { continue }
+                let afterEnd = html.index(r.upperBound, offsetBy: 120, limitedBy: html.endIndex) ?? html.endIndex
+                let snippetAfter = String(html[r.upperBound..<afterEnd])
+                let inlineCur = normalizeCurrencyCode(
+                    extractFirstRegexGroup(in: snippetAfter, pattern: #"(?i)"priceCurrency"\s*:\s*"([^"]+)""#)
+                )
+                return (parsed, inlineCur ?? metaCurrency)
+            }
         }
         return nil
+    }
+
+    private static func extractFirstRegexGroup(in text: String, pattern: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else {
+            return nil
+        }
+        for idx in 1..<match.numberOfRanges {
+            if match.range(at: idx).location != NSNotFound,
+               let r = Range(match.range(at: idx), in: text) {
+                let s = decodeHTMLEntities(String(text[r])).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { return s }
+            }
+        }
+        return nil
+    }
+
+    private static func findPriceInJSONLD(_ node: Any) -> (price: Double, currencyCode: String?)? {
+        if let arr = node as? [Any] {
+            for item in arr {
+                if let hit = findPriceInJSONLD(item) { return hit }
+            }
+            return nil
+        }
+        guard let dict = node as? [String: Any] else { return nil }
+        let typeStr = (dict["@type"] as? String)?.lowercased() ?? ""
+        if typeStr.contains("shipping") || dict["shippingRate"] != nil && dict["offers"] == nil && typeStr.contains("delivery") {
+            return nil
+        }
+        if let offers = dict["offers"] {
+            if let hit = findPriceInJSONLD(offers) { return hit }
+        }
+        let rawCurrency = normalizeCurrencyCode(dict["priceCurrency"] as? String)
+        for key in ["price", "lowPrice"] {
+            if let num = (dict[key] as? NSNumber)?.doubleValue, num > 0 {
+                return (num, rawCurrency)
+            }
+            if let str = dict[key] as? String, let parsed = Money.parse(str), parsed > 0 {
+                return (parsed, rawCurrency ?? normalizeCurrencyCode(str))
+            }
+        }
+        for (_, val) in dict where !(val is String || val is NSNumber) {
+            if let hit = findPriceInJSONLD(val) { return hit }
+        }
+        return nil
+    }
+
+    static func normalizeCurrencyCode(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if s.isEmpty { return nil }
+        let codes = ["BHD", "SAR", "AED", "KWD", "QAR", "OMR", "USD", "EUR", "GBP"]
+        if let exact = codes.first(where: { s.contains($0) }) { return exact }
+        if s == "BD" || s.contains("BD ") { return "BHD" }
+        if s.contains("$") { return "USD" }
+        if s.contains("€") { return "EUR" }
+        if s.contains("£") { return "GBP" }
+        return nil
+    }
+
+    static func convertPriceToTargetCurrency(_ amount: Double, from sourceCurrency: String?, to targetCurrency: String) -> Double {
+        guard amount > 0 else { return amount }
+        let target = normalizeCurrencyCode(targetCurrency) ?? targetCurrency.uppercased()
+        guard let src = normalizeCurrencyCode(sourceCurrency), src != target else {
+            return amount
+        }
+        // Units of each currency per 1 USD (GCC pegged rates + major FX anchors)
+        let perUSD: [String: Double] = [
+            "USD": 1.0,
+            "BHD": 0.3769,
+            "SAR": 3.75,
+            "AED": 3.6725,
+            "QAR": 3.64,
+            "OMR": 0.3845,
+            "KWD": 0.307,
+            "EUR": 0.92,
+            "GBP": 0.79
+        ]
+        guard let srcRate = perUSD[src], let dstRate = perUSD[target], srcRate > 0 else {
+            return amount
+        }
+        let converted = (amount / srcRate) * dstRate
+        let factor = pow(10.0, Double(Money.digits(target)))
+        return (converted * factor).rounded() / factor
     }
 
     private static func decodeHTMLEntities(_ text: String) -> String {
@@ -342,6 +527,7 @@ enum InsightsAIService {
 /// and surfaces resulting alerts inside Insights & Alerts + Home.
 enum WishlistPriceMonitor {
     static let lastCheckKey = "falak.insights.wishlist.lastDailyPriceCheck.v1"
+    static let safeToSpendNotifiedKey = "falak.insights.wishlist.safeToSpendNotified.v1"
     @MainActor private static var isChecking = false
 
     static func lastCheckDate(defaults: UserDefaults = .standard) -> Date? {
@@ -355,7 +541,7 @@ enum WishlistPriceMonitor {
     }
 
     /// Checks all tracked wishlist prices once per calendar day (or immediately when `force == true`).
-    /// Returns the number of items whose price dropped.
+    /// Sends notifications for both price drops and price increases, and returns the number of price drops detected.
     @MainActor
     @discardableResult
     static func checkDailyPricesIfNeeded(
@@ -378,6 +564,7 @@ enum WishlistPriceMonitor {
 
         let trackedItems = wishlistStore.items
         var dropCount = 0
+        var anyChange = false
 
         for item in trackedItems {
             let livePrice: Double?
@@ -387,27 +574,96 @@ enum WishlistPriceMonitor {
                 livePrice = await InsightsAIService.checkWishlistItemPrice(item, currency: currency)
             }
 
-            guard let livePrice, livePrice > 0, livePrice < item.currentPrice - 0.005 else {
-                continue
-            }
+            guard let livePrice, livePrice > 0 else { continue }
 
-            if let drop = wishlistStore.recordPriceDrop(itemID: item.id, newPrice: livePrice, at: now) {
-                dropCount += 1
-                if notifyOnDrop {
-                    let saved = Money.format(drop.oldPrice - drop.newPrice, currency)
-                    _ = await Notifier.requestAuthorization()
-                    Notifier.post(
-                        title: "Price Dropped: \(drop.itemName)",
-                        body: "Now \(Money.format(drop.newPrice, currency)) (down \(saved) from \(Money.format(drop.oldPrice, currency))).",
-                        id: drop.id
-                    )
+            if livePrice < item.currentPrice - 0.005 {
+                if let drop = wishlistStore.recordPriceDrop(itemID: item.id, newPrice: livePrice, at: now) {
+                    dropCount += 1
+                    anyChange = true
+                    if notifyOnDrop {
+                        let saved = Money.format(drop.oldPrice - drop.newPrice, currency)
+                        _ = await Notifier.requestAuthorization()
+                        Notifier.post(
+                            title: "Price Dropped: \(drop.itemName)",
+                            body: "Now \(Money.format(drop.newPrice, currency)) (down \(saved) from \(Money.format(drop.oldPrice, currency))).",
+                            id: drop.id
+                        )
+                    }
+                }
+            } else if livePrice > item.currentPrice + 0.005 {
+                if let inc = wishlistStore.recordPriceIncrease(itemID: item.id, newPrice: livePrice, at: now) {
+                    anyChange = true
+                    if notifyOnDrop {
+                        let diff = Money.format(inc.newPrice - inc.oldPrice, currency)
+                        _ = await Notifier.requestAuthorization()
+                        Notifier.post(
+                            title: "Price Increased: \(inc.itemName)",
+                            body: "Now \(Money.format(inc.newPrice, currency)) (up \(diff) from \(Money.format(inc.oldPrice, currency))).",
+                            id: inc.id
+                        )
+                    }
                 }
             }
         }
 
-        if dropCount > 0 {
+        if anyChange {
             Ledger.notifyDataChanged()
         }
         return dropCount
+    }
+
+    /// Sends a local notification when the user's remaining Safe to Spend covers a tracked wishlist item.
+    /// Deduplicates per cycle & price, and automatically re-arms if Safe to Spend drops below the item's price.
+    @MainActor
+    @discardableResult
+    static func checkSafeToSpendNotifications(
+        finance: Finance,
+        wishlistStore: WishlistStore = .shared,
+        currency: String = AppSettings.currency,
+        notify: Bool = true,
+        defaults: UserDefaults = .standard
+    ) async -> Int {
+        let items = wishlistStore.items
+        var stateMap = (defaults.dictionary(forKey: safeToSpendNotifiedKey) as? [String: String]) ?? [:]
+        guard !items.isEmpty else {
+            if !stateMap.isEmpty {
+                defaults.removeObject(forKey: safeToSpendNotifiedKey)
+            }
+            return 0
+        }
+
+        let remainingSafe = finance.safeToSpend.monthly
+        let cycleTag = "\(Int(Cycle.interval(containing: finance.now, startDay: finance.cycleStartDay).start.timeIntervalSince1970))"
+        var newlyNotified = 0
+        var requestedAuth = false
+        let liveIDs = Set(items.map { $0.id.uuidString })
+        stateMap = stateMap.filter { liveIDs.contains($0.key) }
+
+        for item in items where item.currentPrice > 0 {
+            let key = item.id.uuidString
+            if remainingSafe >= item.currentPrice - 0.0005 {
+                let sig = "\(cycleTag)|\(Int((item.currentPrice * 1000).rounded()))"
+                if stateMap[key] != sig {
+                    stateMap[key] = sig
+                    newlyNotified += 1
+                    if notify {
+                        if !requestedAuth {
+                            _ = await Notifier.requestAuthorization()
+                            requestedAuth = true
+                        }
+                        Notifier.post(
+                            title: "Safe to Spend Covers \(item.name)",
+                            body: "You have \(Money.format(remainingSafe, currency)) left in Safe to Spend — enough for \(item.name) (\(Money.format(item.currentPrice, currency))).",
+                            id: "wishlist-safe-\(key)-\(cycleTag)-\(Int((item.currentPrice * 1000).rounded()))"
+                        )
+                    }
+                }
+            } else {
+                stateMap.removeValue(forKey: key)
+            }
+        }
+
+        defaults.set(stateMap, forKey: safeToSpendNotifiedKey)
+        return newlyNotified
     }
 }

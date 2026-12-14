@@ -52,7 +52,11 @@ struct InsightsProjectionTests {
             #expect(!result.projectedPoints.isEmpty)
             #expect(result.events.contains(where: { $0.kind == .upcomingBill && $0.title == "Batelco Fiber" }))
             #expect(result.events.contains(where: { $0.kind == .loanInstallment }))
-            #expect(result.events.contains(where: { $0.kind == .expectedIncome }))
+            if period == .oneMonth {
+                #expect(!result.events.contains(where: { $0.kind == .expectedIncome }))
+            } else {
+                #expect(result.events.contains(where: { $0.kind == .expectedIncome }))
+            }
             #expect(result.events.contains(where: { $0.kind == .plannedSavings }))
             #expect(!result.primaryInsight.title.isEmpty)
             #expect(!result.primaryInsight.action.isEmpty)
@@ -261,8 +265,10 @@ struct InsightsProjectionTests {
         )
 
         let oneMonth = FinancialProjectionEngine.project(finance: scoped, period: .oneMonth, currency: "BHD", visaTransactions: scopedVisaTxs)
+        let expectedDec21 = cal.date(from: DateComponents(year: 2026, month: 12, day: 21))!
         let expectedDec22 = cal.date(from: DateComponents(year: 2026, month: 12, day: 22))!
-        #expect(cal.isDate(oneMonth.horizonEnd, inSameDayAs: expectedDec22))
+        #expect(cal.isDate(oneMonth.horizonEnd, inSameDayAs: expectedDec21))
+        #expect(cal.isDate(oneMonth.paydayDate, inSameDayAs: expectedDec22))
         // Current Visa balance (200) is deducted directly from starting account balance (1000 -> 800)
         #expect(abs(oneMonth.startingBalance - 800.0) < 0.01)
         // Gross monthly salary (1000) is kept in income while loan & card obligations sit in Outflow/mo
@@ -425,5 +431,262 @@ struct InsightsProjectionTests {
         #expect(store.matches(rule: roadRule, context: RuleEvaluationContext(from: tx)))
         #expect(store.matches(rule: coordRule, context: RuleEvaluationContext(from: tx)))
         #expect(store.matches(rule: typedCoordRule, context: RuleEvaluationContext(from: tx)))
+    }
+
+    @Test func timeMachinePayCycleCutoffExcludesPaidItemsAndBuildsVariableBand() {
+        let cal = Calendar(identifier: .gregorian)
+        let prevCycle = UserDefaults.standard.integer(forKey: Keys.cycleStartDay)
+        defer { UserDefaults.standard.set(prevCycle, forKey: Keys.cycleStartDay) }
+        UserDefaults.standard.set(25, forKey: Keys.cycleStartDay)
+
+        // Cycle 25 Nov -> 25 Dec; on Dec 14, Time Machine projects Dec 14 -> Dec 24 (1 day before payday Dec 25)
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 12))!
+        let bank = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 400.0)
+
+        let paidLoan = Account(name: "Personal Loan", kind: .loan, institution: "BisB", balance: 2000.0)
+        paidLoan.loanMonthlyInstallment = 100.0
+        paidLoan.paymentDueReminder = true
+        paidLoan.paymentDueDate = cal.date(from: DateComponents(year: 2026, month: 12, day: 18))!
+        paidLoan.lastLoanInstallmentPaidAt = cal.date(from: DateComponents(year: 2026, month: 11, day: 28))! // paid this cycle
+
+        let unpaidLoan = Account(name: "Car Loan", kind: .loan, institution: "BisB", balance: 1500.0)
+        unpaidLoan.loanMonthlyInstallment = 80.0
+        unpaidLoan.paymentDueReminder = true
+        unpaidLoan.paymentDueDate = cal.date(from: DateComponents(year: 2026, month: 12, day: 20))!
+
+        let paidBill = Bill(name: "Rent", amount: 150.0, category: .bills, nextDueDate: cal.date(from: DateComponents(year: 2026, month: 12, day: 17))!, frequency: .monthly, isSubscription: false)
+        paidBill.lastPaidDate = cal.date(from: DateComponents(year: 2026, month: 11, day: 29))! // paid this cycle
+
+        let unpaidBill = Bill(name: "Electricity", amount: 30.0, category: .bills, nextDueDate: cal.date(from: DateComponents(year: 2026, month: 12, day: 19))!, frequency: .monthly, isSubscription: false)
+
+        let fundedGoal = SavingsGoal(name: "Travel", symbol: "airplane", target: 2000.0, saved: 500.0, targetDate: now.addingTimeInterval(180 * 86_400), monthlyCommitment: 100.0)
+        let fundedGoalTx = MoneyTransaction(amount: 100.0, isIncome: false, merchant: "Save Travel", category: .internalTransfer, date: cal.date(from: DateComponents(year: 2026, month: 12, day: 2))!, source: .sms, accountID: bank.id)
+        fundedGoalTx.goalID = fundedGoal.id
+
+        let unfundedGoal = SavingsGoal(name: "Reserve", symbol: "shield.fill", target: 2000.0, saved: 200.0, targetDate: now.addingTimeInterval(180 * 86_400), monthlyCommitment: 50.0)
+
+        // 45 days of historical variable spending so weekday/weekend band + volatility populate
+        var historyTxs: [MoneyTransaction] = [fundedGoalTx]
+        for dayBack in 1...45 {
+            guard let d = cal.date(byAdding: .day, value: -dayBack, to: now) else { continue }
+            let isFriOrSat = cal.component(.weekday, from: d) == 6 || cal.component(.weekday, from: d) == 7
+            let amt = isFriOrSat ? 12.0 : 4.0
+            historyTxs.append(MoneyTransaction(amount: amt, isIncome: false, merchant: "Cafe \(dayBack)", category: .dining, date: d, source: .sms, accountID: bank.id))
+        }
+
+        let finance = Finance(
+            transactions: historyTxs,
+            accounts: [bank, paidLoan, unpaidLoan],
+            budgets: [],
+            goals: [fundedGoal, unfundedGoal],
+            bills: [paidBill, unpaidBill],
+            now: now,
+            sharedExpenseOverlay: .empty
+        )
+
+        let proj = FinancialProjectionEngine.project(finance: finance, period: .oneMonth, currency: "BHD")
+        #expect(cal.isDate(proj.horizonEnd, inSameDayAs: cal.date(from: DateComponents(year: 2026, month: 12, day: 24))!))
+        #expect(cal.isDate(proj.paydayDate, inSameDayAs: cal.date(from: DateComponents(year: 2026, month: 12, day: 25))!))
+        #expect(proj.daysUntilPayday == 11)
+        #expect(!proj.events.contains(where: { $0.kind == .expectedIncome }))
+        // Paid items excluded
+        #expect(!proj.events.contains(where: { $0.title == "Rent" }))
+        #expect(!proj.events.contains(where: { $0.title.contains("Personal Loan") }))
+        #expect(!proj.events.contains(where: { $0.title.contains("Travel") }))
+        // Unpaid obligations only: unpaidBill (30) + unpaidLoan (80) + unfundedGoal (50) = 160
+        #expect(abs(proj.committedOutflowsInWindow - 160.0) < 0.01)
+        #expect(abs(proj.startingBalance - 400.0) < 0.01)
+        #expect(abs(proj.projectedEndBalance - 240.0) < 0.01)
+        #expect(abs(proj.safeToSpendPerDay - (240.0 / 11.0)) < 0.01)
+        #expect(proj.hasVariableBand == true)
+        if let lastPt = proj.projectedPoints.last {
+            #expect(lastPt.bandLow <= lastPt.expectedWithVariable)
+            #expect(lastPt.expectedWithVariable <= lastPt.bandHigh)
+            #expect(lastPt.bandHigh <= lastPt.balance)
+        }
+        #expect(proj.payCycleStatus == .onTrack)
+        #expect(proj.runwayDate == nil)
+
+        // Shortfall scenario: large unpaid bill exceeds balance -> runwayDate & Short status
+        let bigBill = Bill(name: "Tuition", amount: 500.0, category: .bills, nextDueDate: cal.date(from: DateComponents(year: 2026, month: 12, day: 18))!, frequency: .monthly, isSubscription: false)
+        let shortFinance = Finance(
+            transactions: [fundedGoalTx],
+            accounts: [bank],
+            budgets: [],
+            goals: [],
+            bills: [bigBill],
+            now: now,
+            sharedExpenseOverlay: .empty
+        )
+        let shortProj = FinancialProjectionEngine.project(finance: shortFinance, period: .oneMonth, currency: "BHD")
+        #expect(shortProj.payCycleStatus == .short)
+        #expect(shortProj.runwayDate != nil)
+        #expect(cal.isDate(shortProj.runwayDate!, inSameDayAs: cal.date(from: DateComponents(year: 2026, month: 12, day: 18))!))
+        #expect(shortProj.daysBeforePaydayWhenRunsOut == 7)
+        #expect(shortProj.uncertainty == .high)
+        #expect(shortProj.uncertainty.title == "Low Confidence")
+    }
+
+    @Test func wishlistHTMLExtractionPriceChangesAndSafeToSpendNotifications() async {
+        // 1. HTML JSON-LD skips zero shipping rate and converts USD -> BHD accurately
+        let jsonLDHTML = """
+        <html><head>
+        <meta property="og:title" content="Logitech M650 White">
+        <script type="application/ld+json">
+        {"@type":"Product","name":"Logitech M650","offers":{"@type":"Offer","price":"20.50","priceCurrency":"USD","shippingDetails":{"@type":"OfferShippingDetails","shippingRate":{"@type":"MonetaryAmount","value":"0"}}}}
+        </script>
+        </head></html>
+        """
+        let extractedLD = InsightsAIService.extractPriceAndCurrencyFromHTML(in: jsonLDHTML)
+        #expect(extractedLD?.price == 20.50)
+        #expect(extractedLD?.currencyCode == "USD")
+        let convertedBHD = InsightsAIService.convertPriceToTargetCurrency(20.50, from: "USD", to: "BHD")
+        #expect(abs(convertedBHD - 7.726) < 0.01)
+
+        // 2. Price drops & price increases both update store and surface alerts
+        let suiteName = "falak.test.wishlist.changes.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = WishlistStore(defaults: defaults, storageKey: "test.wishlist.changes")
+        let day1 = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 10))!
+        let day2 = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 10))!
+
+        let item = WishlistItem(name: "Mouse", productURL: "https://example.com/mouse", currentPrice: 10.0, originalPrice: 10.0)
+        store.add(item)
+
+        _ = await WishlistPriceMonitor.checkDailyPricesIfNeeded(
+            wishlistStore: store,
+            currency: "BHD",
+            force: true,
+            notifyOnDrop: false,
+            defaults: defaults,
+            now: day1,
+            fetcher: { _, _ in 8.0 }
+        )
+        #expect(abs((store.items.first?.currentPrice ?? 0) - 8.0) < 0.001)
+        #expect(store.priceDropEvents.count == 1)
+
+        _ = await WishlistPriceMonitor.checkDailyPricesIfNeeded(
+            wishlistStore: store,
+            currency: "BHD",
+            force: true,
+            notifyOnDrop: false,
+            defaults: defaults,
+            now: day2,
+            fetcher: { _, _ in 12.5 }
+        )
+        #expect(abs((store.items.first?.currentPrice ?? 0) - 12.5) < 0.001)
+        #expect(store.priceIncreaseEvents.count == 1)
+
+        let financeRich = Finance(
+            transactions: [],
+            accounts: [Account(name: "BisB", kind: .bank, institution: "BisB", balance: 100.0)],
+            budgets: [],
+            goals: [],
+            bills: [],
+            now: day2,
+            sharedExpenseOverlay: .empty
+        )
+        let projRich = FinancialProjectionEngine.project(finance: financeRich, period: .oneMonth, currency: "BHD")
+        let alerts = FinancialAlertsEngine.generate(
+            finance: financeRich,
+            projection: projRich,
+            wishlistItems: store.items,
+            priceDropEvents: store.priceDropEvents,
+            priceIncreaseEvents: store.priceIncreaseEvents,
+            currency: "BHD"
+        )
+        #expect(alerts.contains(where: { $0.title == "Price Dropped: Mouse" }))
+        #expect(alerts.contains(where: { $0.title == "Price Increased: Mouse" }))
+
+        // 3. Safe to Spend notification fires once when affordable, ignores duplicate, and re-arms if unaffordable
+        let firstSafeCount = await WishlistPriceMonitor.checkSafeToSpendNotifications(
+            finance: financeRich,
+            wishlistStore: store,
+            currency: "BHD",
+            notify: false,
+            defaults: defaults
+        )
+        #expect(firstSafeCount == 1)
+
+        let dupSafeCount = await WishlistPriceMonitor.checkSafeToSpendNotifications(
+            finance: financeRich,
+            wishlistStore: store,
+            currency: "BHD",
+            notify: false,
+            defaults: defaults
+        )
+        #expect(dupSafeCount == 0)
+
+        let financePoor = Finance(
+            transactions: [],
+            accounts: [Account(name: "BisB", kind: .bank, institution: "BisB", balance: 5.0)],
+            budgets: [],
+            goals: [],
+            bills: [],
+            now: day2,
+            sharedExpenseOverlay: .empty
+        )
+        let poorSafeCount = await WishlistPriceMonitor.checkSafeToSpendNotifications(
+            finance: financePoor,
+            wishlistStore: store,
+            currency: "BHD",
+            notify: false,
+            defaults: defaults
+        )
+        #expect(poorSafeCount == 0)
+
+        let reArmedCount = await WishlistPriceMonitor.checkSafeToSpendNotifications(
+            finance: financeRich,
+            wishlistStore: store,
+            currency: "BHD",
+            notify: false,
+            defaults: defaults
+        )
+        #expect(reArmedCount == 1)
+    }
+
+    @Test func monthlyExpenseComparisonMatchesSameCycleDayPace() {
+        let cal = Calendar(identifier: .gregorian)
+        let prevCycle = UserDefaults.standard.integer(forKey: Keys.cycleStartDay)
+        defer { UserDefaults.standard.set(prevCycle, forKey: Keys.cycleStartDay) }
+        UserDefaults.standard.set(25, forKey: Keys.cycleStartDay)
+
+        // Current cycle: Nov 25 -> Dec 25; today = Dec 14 (Day 20)
+        // Last cycle: Oct 25 -> Nov 25
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 15))!
+        let bank = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 500.0)
+
+        let this1 = MoneyTransaction(amount: 40.0, isIncome: false, merchant: "Lulu", category: .groceries, date: cal.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 12))!, source: .sms, accountID: bank.id)
+        let this2 = MoneyTransaction(amount: 60.0, isIncome: false, merchant: "Talabat", category: .dining, date: cal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 12))!, source: .sms, accountID: bank.id)
+        let transferExcluded = MoneyTransaction(amount: 200.0, isIncome: false, merchant: "Savings", category: .internalTransfer, date: cal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 12))!, source: .sms, accountID: bank.id)
+
+        // Last month: BD 150 before same day-offset (Oct 25..Nov 13), plus BD 90 later (Nov 20) -> 240 full
+        let last1 = MoneyTransaction(amount: 150.0, isIncome: false, merchant: "Rent", category: .bills, date: cal.date(from: DateComponents(year: 2026, month: 10, day: 28, hour: 12))!, source: .sms, accountID: bank.id)
+        let last2 = MoneyTransaction(amount: 90.0, isIncome: false, merchant: "Mall", category: .shopping, date: cal.date(from: DateComponents(year: 2026, month: 11, day: 20, hour: 12))!, source: .sms, accountID: bank.id)
+
+        let finance = Finance(
+            transactions: [this1, this2, transferExcluded, last1, last2],
+            accounts: [bank],
+            budgets: [],
+            goals: [],
+            bills: [],
+            now: now,
+            sharedExpenseOverlay: .empty
+        )
+
+        let comp = FinancialProjectionEngine.monthlyExpenseComparison(finance: finance, currency: "BHD")
+        #expect(comp.currentDayNumber == 20)
+        #expect(comp.totalDaysInCycle == 30)
+        #expect(abs(comp.thisMonthTotalSoFar - 100.0) < 0.01)
+        #expect(abs(comp.lastMonthTotalAtSameDay - 150.0) < 0.01)
+        #expect(abs(comp.lastMonthFullTotal - 240.0) < 0.01)
+        #expect(comp.isSpendingLess == true)
+        #expect(comp.headline == "So far, you're spending less than last month.")
+        #expect(comp.thisMonthPoints.count == 20)
+        #expect(comp.lastMonthUpToTodayPoints.count == 20)
+        #expect(comp.lastMonthAfterTodayPoints.first?.dayNumber == 20)
+        #expect(comp.lastMonthAfterTodayPoints.last?.dayNumber == 30)
     }
 }

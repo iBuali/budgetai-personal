@@ -6,6 +6,7 @@ import SwiftData
 struct WishlistDashboardView: View {
     var onSimulateBuyNow: (Double, String) -> Void
 
+    @Environment(AppState.self) private var appState
     @Query(sort: \MoneyTransaction.date, order: .reverse) private var transactions: [MoneyTransaction]
     @Query(sort: \Account.createdAt) private var accounts: [Account]
     @Query private var budgets: [Budget]
@@ -31,59 +32,82 @@ struct WishlistDashboardView: View {
             return lhs.updatedAt > rhs.updatedAt
         }
 
-        ScrollView {
-            VStack(spacing: 14) {
-                if sortedItems.isEmpty {
-                    ContentUnavailableView {
-                        Label("Your Wishlist is Empty", systemImage: "heart.text.square")
-                    } description: {
-                        Text("Add products or links you want to buy. FALAK tracks prices and tells you when each item fits your budget safely.")
-                    } actions: {
-                        Button("Add Wishlist Item") { showAddSheet = true }
-                            .buttonStyle(.borderedProminent)
+        List {
+            if !sortedItems.isEmpty {
+                if let status = priceCheckStatus {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.cobalt)
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(Theme.secondaryInk)
+                        Spacer()
                     }
-                    .padding(.top, 48)
-                } else {
-                    if let status = priceCheckStatus {
-                        HStack(spacing: 8) {
-                            Image(systemName: "sparkles")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Theme.cobalt)
-                            Text(status)
-                                .font(.caption)
-                                .foregroundStyle(Theme.secondaryInk)
-                            Spacer()
-                        }
-                        .card(padding: 12)
-                    } else if let lastCheck = WishlistPriceMonitor.lastCheckDate() {
-                        HStack(spacing: 6) {
-                            Image(systemName: "clock.badge.checkmark")
-                                .font(.caption2)
-                                .foregroundStyle(Theme.positive)
-                            Text("AI checks prices daily · Last checked \(lastCheck.formatted(.relative(presentation: .named)))")
-                                .font(.caption2)
-                                .foregroundStyle(Theme.secondaryInk)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 4)
+                    .card(padding: 12)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 4, trailing: 16))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                } else if let lastCheck = WishlistPriceMonitor.lastCheckDate() {
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock.badge.checkmark")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.positive)
+                        Text("AI checks prices daily · Last checked \(lastCheck.formatted(.relative(presentation: .named)))")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.secondaryInk)
+                        Spacer()
                     }
+                    .padding(.horizontal, 4)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 2, trailing: 16))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                }
 
-                    ForEach(sortedItems) { item in
-                        let eval = WishlistEvaluator.evaluate(item: item, finance: f, projection: projection, currency: currency)
-                        Button {
-                            inspectingItem = item
+                ForEach(sortedItems) { item in
+                    let eval = WishlistEvaluator.evaluate(item: item, finance: f, projection: projection, currency: currency)
+                    Button {
+                        inspectingItem = item
+                    } label: {
+                        wishlistRow(item: item, eval: eval)
+                    }
+                    .buttonStyle(PressableStyle())
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                store.delete(id: item.id)
+                                appState.show("Removed \(item.name)")
+                            }
                         } label: {
-                            wishlistRow(item: item, eval: eval)
+                            Label("Delete", systemImage: "trash")
                         }
-                        .buttonStyle(PressableStyle())
+                    }
+                }
+                .onDelete { offsets in
+                    for idx in offsets where sortedItems.indices.contains(idx) {
+                        store.delete(id: sortedItems[idx].id)
                     }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 28)
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
         .canvasBackground()
+        .overlay {
+            if sortedItems.isEmpty {
+                ContentUnavailableView {
+                    Label("Your Wishlist is Empty", systemImage: "heart.text.square")
+                } description: {
+                    Text("Add products or links you want to buy. FALAK tracks prices and tells you when each item fits your budget safely.")
+                } actions: {
+                    Button("Add Wishlist Item") { showAddSheet = true }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+        }
         .navigationTitle("Wishlist Intelligence")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -109,6 +133,7 @@ struct WishlistDashboardView: View {
         }
         .task {
             await WishlistPriceMonitor.checkDailyPricesIfNeeded(currency: currency)
+            await WishlistPriceMonitor.checkSafeToSpendNotifications(finance: f, currency: currency)
         }
         .sheet(isPresented: $showAddSheet) {
             WishlistItemEditorSheet(existing: nil)
@@ -190,6 +215,12 @@ struct WishlistDashboardView: View {
                         .background(Theme.positive.opacity(0.14), in: Capsule())
                         .foregroundStyle(Theme.positive)
                 }
+                if let urlStr = item.productURL, let url = normalizedWishlistURL(urlStr) {
+                    Label(url.host ?? "Link", systemImage: "link")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Theme.cobalt)
+                        .lineLimit(1)
+                }
                 Spacer()
             }
         }
@@ -217,13 +248,43 @@ struct WishlistDashboardView: View {
     private func runManualPriceCheck() async {
         checkingPrices = true
         defer { checkingPrices = false }
+        let startDrops = store.priceDropEvents.count
+        let startIncreases = store.priceIncreaseEvents.count
         let drops = await WishlistPriceMonitor.checkDailyPricesIfNeeded(currency: currency, force: true)
-        if drops > 0 {
-            priceCheckStatus = "\(drops) price drop\(drops == 1 ? "" : "s") detected and added to Insights & Alerts."
+        let f = Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
+        let safeAlerts = await WishlistPriceMonitor.checkSafeToSpendNotifications(finance: f, currency: currency)
+        let newDrops = max(drops, store.priceDropEvents.count - startDrops)
+        let newIncreases = max(0, store.priceIncreaseEvents.count - startIncreases)
+
+        if newDrops > 0 || newIncreases > 0 {
+            var parts: [String] = []
+            if newDrops > 0 { parts.append("\(newDrops) price drop\(newDrops == 1 ? "" : "s")") }
+            if newIncreases > 0 { parts.append("\(newIncreases) price increase\(newIncreases == 1 ? "" : "s")") }
+            priceCheckStatus = "Detected " + parts.joined(separator: " and ") + " and sent notifications."
+        } else if safeAlerts > 0 {
+            priceCheckStatus = "Checked \(store.items.count) item\(store.items.count == 1 ? "" : "s") — Safe to Spend now covers \(safeAlerts) item\(safeAlerts == 1 ? "" : "s")."
         } else {
-            priceCheckStatus = "Checked \(store.items.count) item\(store.items.count == 1 ? "" : "s") — no price drops right now."
+            priceCheckStatus = "Checked \(store.items.count) item\(store.items.count == 1 ? "" : "s") — prices unchanged."
         }
     }
+}
+
+private func normalizedWishlistURL(_ raw: String?) -> URL? {
+    guard let raw else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let lower = trimmed.lowercased()
+    if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+        return URL(string: trimmed)
+    }
+    if lower.hasPrefix("www.") {
+        return URL(string: "https://" + trimmed)
+    }
+    return nil
+}
+
+private func looksLikeWishlistURL(_ raw: String) -> Bool {
+    normalizedWishlistURL(raw) != nil
 }
 
 // MARK: - Add / Edit Wishlist Item Sheet
@@ -245,6 +306,8 @@ struct WishlistItemEditorSheet: View {
     @State private var desiredDate = Calendar.current.date(byAdding: .month, value: 1, to: .now) ?? .now
     @State private var detecting = false
     @State private var detectNote: String? = nil
+    @State private var lastAutoDetectedInput = ""
+    @State private var didAppearSetup = false
 
     private var canSave: Bool {
         !nameOrLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (Money.parse(priceText) ?? 0) > 0
@@ -254,7 +317,28 @@ struct WishlistItemEditorSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Product name or link", text: $nameOrLink)
+                    TextField("Product name or paste link", text: $nameOrLink)
+                        .onChange(of: nameOrLink) { _, newValue in
+                            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if looksLikeWishlistURL(clean) {
+                                productURL = normalizedWishlistURL(clean)?.absoluteString ?? clean
+                                if didAppearSetup && clean != lastAutoDetectedInput {
+                                    lastAutoDetectedInput = clean
+                                    Task { await runDetection(explicitInput: clean) }
+                                }
+                            }
+                        }
+                    TextField("Product Link (optional)", text: $productURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onChange(of: productURL) { _, newValue in
+                            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if didAppearSetup && looksLikeWishlistURL(clean) && clean != lastAutoDetectedInput {
+                                lastAutoDetectedInput = clean
+                                Task { await runDetection(explicitInput: clean) }
+                            }
+                        }
                     Button {
                         Task { await runDetection() }
                     } label: {
@@ -264,11 +348,11 @@ struct WishlistItemEditorSheet: View {
                             } else {
                                 Image(systemName: "sparkles")
                             }
-                            Text(detecting ? "Detecting price & image…" : "Detect Price & Image with AI")
+                            Text(detecting ? "Fetching actual price & details…" : "Detect Actual Price & Image")
                                 .font(.subheadline.weight(.medium))
                         }
                     }
-                    .disabled(detecting || nameOrLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(detecting || (nameOrLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && productURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
 
                     if let detectNote {
                         Text(detectNote)
@@ -277,6 +361,8 @@ struct WishlistItemEditorSheet: View {
                     }
                 } header: {
                     Text("Product")
+                } footer: {
+                    Text("Paste any product URL to automatically fetch its live price and keep the link saved.")
                 }
 
                 Section("Pricing") {
@@ -338,9 +424,11 @@ struct WishlistItemEditorSheet: View {
                 }
             }
             .onAppear {
+                defer { didAppearSetup = true }
                 guard let existing else { return }
                 nameOrLink = existing.name
                 productURL = existing.productURL ?? ""
+                lastAutoDetectedInput = existing.productURL ?? ""
                 priceText = Money.number(existing.currentPrice, decimals: Money.digits(currency)).replacingOccurrences(of: ",", with: "")
                 if let tp = existing.targetPrice, tp > 0 {
                     targetPriceText = Money.number(tp, decimals: Money.digits(currency)).replacingOccurrences(of: ",", with: "")
@@ -356,11 +444,15 @@ struct WishlistItemEditorSheet: View {
         }
     }
 
-    private func runDetection() async {
-        let input = nameOrLink.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func runDetection(explicitInput: String? = nil) async {
+        let trimmedURL = productURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = nameOrLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        let input = explicitInput
+            ?? (looksLikeWishlistURL(trimmedURL) ? trimmedURL : trimmedName)
         guard !input.isEmpty else { return }
-        if input.lowercased().hasPrefix("http") || input.lowercased().hasPrefix("www.") {
-            productURL = input
+        if let normalized = normalizedWishlistURL(input)?.absoluteString {
+            productURL = normalized
+            lastAutoDetectedInput = normalized
         }
         detecting = true
         let info = await InsightsAIService.detectProductMetadata(queryOrURL: input, currency: currency)
@@ -369,7 +461,9 @@ struct WishlistItemEditorSheet: View {
             detectNote = "Could not detect price automatically — please enter it manually."
             return
         }
-        if let n = info.name, !n.isEmpty { nameOrLink = n }
+        if let n = info.name, !n.isEmpty, trimmedName.isEmpty || looksLikeWishlistURL(trimmedName) || explicitInput == nil {
+            nameOrLink = n
+        }
         if let p = info.price, p > 0 {
             priceText = Money.number(p, decimals: Money.digits(currency)).replacingOccurrences(of: ",", with: "")
         }
@@ -382,9 +476,16 @@ struct WishlistItemEditorSheet: View {
         guard let price = Money.parse(priceText), price > 0 else { return }
         let target = Money.parse(targetPriceText).flatMap { $0 > 0 ? $0 : nil }
         let cleanName = nameOrLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanURLStr = productURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalURL: String? = {
+            if let u = normalizedWishlistURL(cleanURLStr) { return u.absoluteString }
+            if !cleanURLStr.isEmpty { return cleanURLStr }
+            if let u = normalizedWishlistURL(cleanName) { return u.absoluteString }
+            return nil
+        }()
         if var item = existing {
             item.name = cleanName
-            item.productURL = productURL.isEmpty ? item.productURL : productURL
+            item.productURL = finalURL
             item.currentPrice = price
             item.targetPrice = target
             item.imageURL = imageURL.isEmpty ? item.imageURL : imageURL
@@ -396,7 +497,7 @@ struct WishlistItemEditorSheet: View {
         } else {
             let item = WishlistItem(
                 name: cleanName,
-                productURL: productURL.isEmpty ? nil : productURL,
+                productURL: finalURL,
                 currentPrice: price,
                 originalPrice: price,
                 targetPrice: target,
@@ -407,6 +508,17 @@ struct WishlistItemEditorSheet: View {
             )
             WishlistStore.shared.add(item)
             appState.show("Added \(cleanName) to Wishlist")
+        }
+        let ctx = DataStore.shared.mainContext
+        let cur = currency
+        Task { @MainActor in
+            let txs = (try? ctx.fetch(FetchDescriptor<MoneyTransaction>())) ?? []
+            let accs = (try? ctx.fetch(FetchDescriptor<Account>())) ?? []
+            let buds = (try? ctx.fetch(FetchDescriptor<Budget>())) ?? []
+            let gls = (try? ctx.fetch(FetchDescriptor<SavingsGoal>())) ?? []
+            let bls = (try? ctx.fetch(FetchDescriptor<Bill>())) ?? []
+            let f = Finance(transactions: txs, accounts: accs, budgets: buds, goals: gls, bills: bls)
+            _ = await WishlistPriceMonitor.checkSafeToSpendNotifications(finance: f, currency: cur)
         }
         dismiss()
     }
@@ -469,6 +581,23 @@ private struct WishlistItemDetailSheet: View {
                 }
 
                 Section {
+                    if let url = normalizedWishlistURL(item.productURL) {
+                        Link(destination: url) {
+                            HStack(spacing: 10) {
+                                Label("Open Product Link", systemImage: "safari")
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(Theme.cobalt)
+                                Spacer()
+                                Text(url.host ?? "Open")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .lineLimit(1)
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.cobalt)
+                            }
+                        }
+                    }
                     Button {
                         onSimulate()
                     } label: {

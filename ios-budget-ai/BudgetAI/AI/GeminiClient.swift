@@ -31,14 +31,15 @@ struct GeminiClient {
     let apiKey: String
     let model: String
 
-    func generate(system: String?, turns: [GeminiTurn], schema: [String: Any]? = nil, temperature: Double = 0.4) async throws -> String {
+    func generate(system: String?, turns: [GeminiTurn], schema: [String: Any]? = nil, temperature: Double = 0.4, timeoutInterval: TimeInterval = 45) async throws -> String {
         // Try the chosen model, then fall back to other current models if it's unavailable to this key.
         var candidates = [model] + Self.models.filter { $0 != model }
         var lastError: Error = GeminiError.empty
         while !candidates.isEmpty {
+            try Task.checkCancellation()
             let current = candidates.removeFirst()
             do {
-                return try await request(model: current, system: system, turns: turns, schema: schema, temperature: temperature)
+                return try await request(model: current, system: system, turns: turns, schema: schema, temperature: temperature, timeoutInterval: timeoutInterval)
             } catch GeminiError.http(let code, let message) where code == 404 || (code == 400 && message.lowercased().contains("model")) {
                 lastError = GeminiError.http(code, message)
                 continue
@@ -47,7 +48,7 @@ struct GeminiClient {
         throw lastError
     }
 
-    private func request(model: String, system: String?, turns: [GeminiTurn], schema: [String: Any]?, temperature: Double) async throws -> String {
+    private func request(model: String, system: String?, turns: [GeminiTurn], schema: [String: Any]?, temperature: Double, timeoutInterval: TimeInterval) async throws -> String {
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent") else {
             throw GeminiError.empty
         }
@@ -62,7 +63,7 @@ struct GeminiClient {
         }
         body["generationConfig"] = config
 
-        var req = URLRequest(url: url, timeoutInterval: 45)
+        var req = URLRequest(url: url, timeoutInterval: timeoutInterval)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")

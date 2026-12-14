@@ -75,6 +75,7 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
             }
             let firstResult = await group.next() ?? nil
             await MainActor.run {
+                self.manager.stopUpdatingLocation()
                 if let cont = self.continuation {
                     self.continuation = nil
                     cont.resume(returning: nil)
@@ -99,10 +100,14 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
         let placemark: CLPlacemark? = await withTaskGroup(of: CLPlacemark?.self) { group in
             group.addTask {
                 let geocoder = CLGeocoder()
-                if let placemarks = try? await geocoder.reverseGeocodeLocation(location), let first = placemarks.first {
-                    return first
+                return await withTaskCancellationHandler {
+                    if let placemarks = try? await geocoder.reverseGeocodeLocation(location), let first = placemarks.first {
+                        return first
+                    }
+                    return nil
+                } onCancel: {
+                    geocoder.cancelGeocode()
                 }
-                return nil
             }
             group.addTask {
                 let nanos = UInt64(max(0.2, maxWaitSeconds) * 1_000_000_000)
@@ -166,34 +171,42 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
         longitude: Double? = nil,
         rawSMS: String? = nil,
         merchant: String? = nil,
-        autoCaptureGPS: Bool = false
+        autoCaptureGPS: Bool = false,
+        fastBackgroundMode: Bool = false
     ) async -> TransactionLocationData? {
+        let geocodeWait = fastBackgroundMode ? 0.5 : 0.8
+
         // 1. Explicit valid coordinates passed in
         if let lat = latitude, let lon = longitude,
            (-90.0...90.0).contains(lat), (-180.0...180.0).contains(lon),
            (abs(lat) > 0.0001 || abs(lon) > 0.0001) {
             let clLoc = CLLocation(latitude: lat, longitude: lon)
-            return await reverseGeocode(location: clLoc, fallbackPlaceName: merchant ?? rawInput, maxWaitSeconds: 0.8)
+            return await reverseGeocode(location: clLoc, fallbackPlaceName: merchant ?? rawInput, maxWaitSeconds: geocodeWait)
         }
 
         // 2. Coordinate numbers or address passed as rawInput string
         if let raw = rawInput?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             if let coords = Self.parseCoordinates(from: raw) {
                 let clLoc = CLLocation(latitude: coords.latitude, longitude: coords.longitude)
-                return await reverseGeocode(location: clLoc, fallbackPlaceName: merchant, maxWaitSeconds: 0.8)
+                return await reverseGeocode(location: clLoc, fallbackPlaceName: merchant, maxWaitSeconds: geocodeWait)
             }
 
             if !isGenericPlaceName(raw) {
                 let placemark: CLPlacemark? = await withTaskGroup(of: CLPlacemark?.self) { group in
                     group.addTask {
                         let geocoder = CLGeocoder()
-                        if let placemarks = try? await geocoder.geocodeAddressString(raw), let pm = placemarks.first {
-                            return pm
+                        return await withTaskCancellationHandler {
+                            if let placemarks = try? await geocoder.geocodeAddressString(raw), let pm = placemarks.first {
+                                return pm
+                            }
+                            return nil
+                        } onCancel: {
+                            geocoder.cancelGeocode()
                         }
-                        return nil
                     }
                     group.addTask {
-                        try? await Task.sleep(nanoseconds: 800_000_000)
+                        let nanos = UInt64(geocodeWait * 1_000_000_000)
+                        try? await Task.sleep(nanoseconds: nanos)
                         return nil
                     }
                     let res = await group.next() ?? nil
@@ -231,7 +244,12 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
 
         // 3. Automatic GPS capture when triggered by live SMS automation (AddBankSMSIntent)
         if autoCaptureGPS {
-            if let liveGPS = await captureCurrentLocation(fallbackPlaceName: merchant, timeoutSeconds: 1.0) {
+            if fastBackgroundMode {
+                // Never wake live GPS hardware in background Shortcuts automations; only use non-blocking recent cache.
+                if let cached = cachedRecentLocation {
+                    return await reverseGeocode(location: cached, fallbackPlaceName: merchant, maxWaitSeconds: 0.4)
+                }
+            } else if let liveGPS = await captureCurrentLocation(fallbackPlaceName: merchant, timeoutSeconds: 1.0) {
                 return liveGPS
             }
         }

@@ -92,8 +92,10 @@ final class WishlistStore {
     private let defaults: UserDefaults
     private let storageKey: String
     private var priceDropsKey: String { "\(storageKey).priceDrops" }
+    private var priceIncreasesKey: String { "\(storageKey).priceIncreases" }
     private(set) var items: [WishlistItem] = []
     private(set) var priceDropEvents: [WishlistPriceDropEvent] = []
+    private(set) var priceIncreaseEvents: [WishlistPriceDropEvent] = []
 
     init(defaults: UserDefaults = .standard, storageKey: String = "falak.insights.wishlist.v1") {
         self.defaults = defaults
@@ -153,17 +155,49 @@ final class WishlistStore {
         return event
     }
 
+    /// Updates a wishlist item when a higher live price is detected and records a persisted price increase event.
+    @discardableResult
+    func recordPriceIncrease(itemID: UUID, newPrice: Double, at date: Date = Date()) -> WishlistPriceDropEvent? {
+        guard newPrice > 0,
+              let idx = items.firstIndex(where: { $0.id == itemID }) else { return nil }
+        let oldPrice = items[idx].currentPrice
+        guard newPrice > oldPrice + 0.005 else { return nil }
+
+        items[idx].currentPrice = newPrice
+        items[idx].updatedAt = date
+        items[idx].priceHistory.append(WishlistPricePoint(price: newPrice, date: date))
+
+        let event = WishlistPriceDropEvent(
+            id: "wishlist-increase-\(itemID.uuidString)-\(Int((newPrice * 1000).rounded()))",
+            itemID: itemID,
+            itemName: items[idx].name,
+            oldPrice: oldPrice,
+            newPrice: newPrice,
+            detectedAt: date
+        )
+        priceIncreaseEvents.removeAll { $0.id == event.id || $0.itemID == itemID }
+        priceIncreaseEvents.insert(event, at: 0)
+        if priceIncreaseEvents.count > 30 {
+            priceIncreaseEvents = Array(priceIncreaseEvents.prefix(30))
+        }
+        save()
+        return event
+    }
+
     func delete(id: UUID) {
         items.removeAll { $0.id == id }
         priceDropEvents.removeAll { $0.itemID == id }
+        priceIncreaseEvents.removeAll { $0.itemID == id }
         save()
     }
 
     func clearAll() {
         items = []
         priceDropEvents = []
+        priceIncreaseEvents = []
         defaults.removeObject(forKey: storageKey)
         defaults.removeObject(forKey: priceDropsKey)
+        defaults.removeObject(forKey: priceIncreasesKey)
     }
 
     private func load() {
@@ -180,6 +214,13 @@ final class WishlistStore {
         } else {
             priceDropEvents = []
         }
+
+        if let incData = defaults.data(forKey: priceIncreasesKey),
+           let decodedInc = try? JSONDecoder().decode([WishlistPriceDropEvent].self, from: incData) {
+            priceIncreaseEvents = decodedInc
+        } else {
+            priceIncreaseEvents = []
+        }
     }
 
     private func save() {
@@ -188,6 +229,9 @@ final class WishlistStore {
         }
         if let dropData = try? JSONEncoder().encode(priceDropEvents) {
             defaults.set(dropData, forKey: priceDropsKey)
+        }
+        if let incData = try? JSONEncoder().encode(priceIncreaseEvents) {
+            defaults.set(incData, forKey: priceIncreasesKey)
         }
     }
 }
@@ -438,6 +482,7 @@ enum FinancialAlertsEngine {
         projection: FinancialProjectionResult,
         wishlistItems: [WishlistItem],
         priceDropEvents: [WishlistPriceDropEvent] = WishlistStore.shared.priceDropEvents,
+        priceIncreaseEvents: [WishlistPriceDropEvent] = WishlistStore.shared.priceIncreaseEvents,
         currency: String = AppSettings.currency
     ) -> [FinancialAlert] {
         var alerts: [FinancialAlert] = []
@@ -640,7 +685,7 @@ enum FinancialAlertsEngine {
             ))
         }
 
-        // 8. Wishlist Price Drops (Immediate high-priority alerts from daily AI price checks)
+        // 8. Wishlist Price Drops & Increases (Immediate alerts from daily AI/link price checks)
         let sevenDaysAgo = cal.date(byAdding: .day, value: -7, to: now) ?? now
         for drop in priceDropEvents where drop.detectedAt >= sevenDaysAgo {
             let dropDiff = max(0, drop.oldPrice - drop.newPrice)
@@ -659,15 +704,44 @@ enum FinancialAlertsEngine {
                 createdAt: drop.detectedAt
             ))
         }
+        for inc in priceIncreaseEvents where inc.detectedAt >= sevenDaysAgo {
+            let incDiff = max(0, inc.newPrice - inc.oldPrice)
+            let pct = inc.oldPrice > 0.005 ? Int(((incDiff / inc.oldPrice) * 100.0).rounded()) : 0
+            let pctText = pct >= 1 ? " (+\(pct)%)" : ""
+            alerts.append(FinancialAlert(
+                id: inc.id,
+                title: "Price Increased: \(inc.itemName)",
+                explanation: "Price rose from \(Money.format(inc.oldPrice, currency)) to \(Money.format(inc.newPrice, currency))\(pctText), up by \(Money.format(incDiff, currency)).",
+                amount: inc.newPrice,
+                timeframe: "Price Increase",
+                category: .wishlistOpportunity,
+                priority: .medium,
+                recommendedAction: "Review your Wishlist or wait for the price to drop again.",
+                action: .openWishlist,
+                createdAt: inc.detectedAt
+            ))
+        }
 
-        // 9. Wishlist Opportunities (Target Price Reached or Good Time to Buy)
+        // 9. Wishlist Opportunities (Remaining Safe to Spend covers item, Target Price Reached, or Good Time to Buy)
+        let remainingSafe = f.safeToSpend.monthly
         for item in wishlistItems {
             let eval = WishlistEvaluator.evaluate(item: item, finance: f, projection: projection, currency: currency)
-            if item.hasReachedTargetPrice || eval.suitability == .goodTimeToBuy {
+            let safeToSpendCovers = item.currentPrice > 0 && remainingSafe >= item.currentPrice - 0.0005
+            if item.hasReachedTargetPrice || eval.suitability == .goodTimeToBuy || safeToSpendCovers {
+                let title: String = {
+                    if item.hasReachedTargetPrice { return "\(item.name) Hit Target Price" }
+                    if safeToSpendCovers && eval.suitability != .goodTimeToBuy {
+                        return "Safe to Spend Covers \(item.name)"
+                    }
+                    return "Good Time to Buy \(item.name)"
+                }()
+                let explanation = safeToSpendCovers && eval.suitability != .goodTimeToBuy
+                    ? "Your remaining Safe to Spend (\(Money.format(remainingSafe, currency))) covers \(Money.format(item.currentPrice, currency))."
+                    : eval.reason
                 alerts.append(FinancialAlert(
                     id: "wishlist-opp-\(item.id.uuidString)-\(Int(item.currentPrice))",
-                    title: item.hasReachedTargetPrice ? "\(item.name) Hit Target Price" : "Good Time to Buy \(item.name)",
-                    explanation: eval.reason,
+                    title: title,
+                    explanation: explanation,
                     amount: item.currentPrice,
                     timeframe: "Wishlist",
                     category: .wishlistOpportunity,

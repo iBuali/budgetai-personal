@@ -81,7 +81,7 @@ struct InsightsView: View {
 
         badges = SummaryBadges(
             timeMachineBadge: previewProjection.hasSufficientData
-                ? "1M: \(Money.format(previewProjection.projectedEndBalance, currency))"
+                ? "Cycle: \(Money.format(previewProjection.projectedEndBalance, currency))"
                 : "Forecast Ready",
             timeMachineSeverity: previewProjection.primaryInsight.severity,
             wishlistBadge: wishlistStore.items.isEmpty

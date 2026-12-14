@@ -52,7 +52,8 @@ struct AddBankSMSIntent: AppIntent {
             location: location,
             latitude: latitude,
             longitude: longitude,
-            autoCaptureLocation: true
+            autoCaptureLocation: true,
+            fastBackgroundMode: true
         )
         return .result(dialog: IntentDialog(stringLiteral: outcome.message))
     }
@@ -103,6 +104,9 @@ struct AddBankNotificationIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        let hasExplicitLocation = (location?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            || latitude != nil
+            || longitude != nil
         let input = TransactionCaptureInput(
             source: .bankNotification,
             title: notificationTitle,
@@ -112,7 +116,8 @@ struct AddBankNotificationIntent: AppIntent {
             location: location,
             latitude: latitude,
             longitude: longitude,
-            autoCaptureLocation: true
+            autoCaptureLocation: hasExplicitLocation,
+            fastBackgroundMode: true
         )
         let outcome = await SMSImporter.importCapture(input, context: DataStore.shared.mainContext)
         return .result(dialog: IntentDialog(stringLiteral: outcome.message))
