@@ -4111,12 +4111,11 @@ struct BudgetAITests {
     }
 
     @Test func foreignCurrencyTransactionsAreIgnoredWithoutAffectingLocalBalances() async throws {
-        let schema = Schema(BudgetModels.all)
-        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-        let container = try ModelContainer(for: schema, configurations: [config])
-        let context = ModelContext(container)
+        let context = makeCleanContext()
 
-        let ila = Account(name: "ila", kind: .bank, institution: "ila", balance: 880.474, emoji: "🏦", smsMatch: "3999", iban: "BH65ABCO18669779101101")
+        let ila = Account(name: "ila", kind: .bank, institution: "ila", balance: 880.474, emoji: "🏦")
+        ila.smsMatch = "3999"
+        ila.iban = "BH65ABCO18669779101101"
         context.insert(ila)
         try context.save()
 
@@ -4158,13 +4157,12 @@ struct BudgetAITests {
     }
 
     @Test func creditCardStatementNotificationsAreClassifiedAndIgnoredSafely() async throws {
-        let schema = Schema(BudgetModels.all)
-        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-        let container = try ModelContainer(for: schema, configurations: [config])
-        let context = ModelContext(container)
+        let context = makeCleanContext()
 
-        let bank = Account(name: "BisB Checking", kind: .bank, institution: "BisB", balance: 1200.000, emoji: "🏦", smsMatch: "3876")
-        let visa = Account(name: "Visa Infinite", kind: .creditCard, institution: "BisB", balance: 450.000, emoji: "💳", smsMatch: "4821")
+        let bank = Account(name: "BisB Checking", kind: .bank, institution: "BisB", balance: 1200.000, emoji: "🏦")
+        bank.smsMatch = "3876"
+        let visa = Account(name: "Visa Infinite", kind: .creditCard, institution: "BisB", balance: 450.000, emoji: "💳")
+        visa.smsMatch = "4821"
         context.insert(bank)
         context.insert(visa)
         try context.save()
