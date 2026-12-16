@@ -4168,7 +4168,7 @@ struct BudgetAITests {
         try context.save()
 
         let financeBefore = Finance(transactions: [], accounts: [bank, visa])
-        let spendableBefore = financeBefore.spendableCash
+        let spendableBefore = financeBefore.safeToSpend.monthly
 
         // 1. User's exact VISA INFINITE statement example + diverse issuer statement variants
         let statementMessages = [
@@ -4195,7 +4195,7 @@ struct BudgetAITests {
         #expect(abs(bank.balance - 1200.000) < 0.0001)
         #expect(abs(visa.balance - 450.000) < 0.0001)
         let financeAfter = Finance(transactions: txs, accounts: [bank, visa])
-        #expect(abs(financeAfter.spendableCash - spendableBefore) < 0.0001)
+        #expect(abs(financeAfter.safeToSpend.monthly - spendableBefore) < 0.0001)
 
         // 2. Ensure actual credit card purchase, payment, and refund continue processing normally
         let purchaseSMS = "Purchase at CARREFOUR for BHD 25.000 using your VISA INFINITE card ****4821 on 15/12/2026 12:00. Avl Bal BHD 4,975.000"
