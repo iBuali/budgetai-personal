@@ -734,7 +734,7 @@ struct InsightsProjectionTests {
         #expect(scoped.accounts.contains(where: { $0.id == bank.id }))
     }
 
-    @Test func timeMachineAnchorsActualSmoothlySupportsWhatIfExclusionAndSmoothsOutliers() {
+    @Test func timeMachineAnchorsActualSmoothlySupportsWhatIfExclusionAndSmoothsOutliers() throws {
         let cal = Calendar(identifier: .gregorian)
         let prevCycle = UserDefaults.standard.integer(forKey: Keys.cycleStartDay)
         defer { UserDefaults.standard.set(prevCycle, forKey: Keys.cycleStartDay) }
