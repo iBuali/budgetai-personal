@@ -1055,7 +1055,7 @@ struct TransactionRuleBuilderSheet: View {
             if !cleanName.isEmpty { return cleanName }
             let condSummary = chosenConditions.map(\.displayValue).joined(separator: logic == .and ? " + " : " | ")
             if let cat = effectiveCat {
-                return "\(condSummary) → \(cat.rawValue)"
+                return "\(condSummary) → \(cat.title)"
             }
             return condSummary
         }()
@@ -1297,7 +1297,7 @@ struct TransactionRuleBuilderSheet: View {
         if let transferKind = actions.effectiveTransferKind {
             let targetCat: SpendCategory = (transferKind == .internalTransfer) ? .internalTransfer : .transfers
             if tx.category != targetCat {
-                changes.append(("Category", tx.category.rawValue, targetCat.rawValue))
+                changes.append(("Category", tx.category.title, targetCat.title))
             }
             if let fromID = actions.fromAccountID ?? actions.overrideAccountID, tx.accountID != fromID {
                 changes.append(("Account", accountName(for: tx.accountID), accountName(for: fromID)))
@@ -1313,7 +1313,7 @@ struct TransactionRuleBuilderSheet: View {
                 changes.append(("Account", accountName(for: tx.accountID), accountName(for: overrideID)))
             }
             if let cat = actions.category, tx.category != cat {
-                changes.append(("Category", tx.category.rawValue, cat.rawValue))
+                changes.append(("Category", tx.category.title, cat.title))
             }
         }
 

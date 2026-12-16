@@ -105,7 +105,7 @@ enum AIService {
         You read bank and wallet SMS alerts from Bahrain and the GCC in English or Arabic (including NBB, BBK, BisB, ila Bank, \
         KFH, Al Salam Bank, BenefitPay, Fawri+, Fawri) and extract one financial transaction.
         CRITICAL RULES:
-        1. Set isTransaction=false for OTPs, verification codes, declined/failed alerts, promotional offers, or balance-only inquiries.
+        1. Set isTransaction=false for OTPs, verification codes, declined/failed alerts, credit card statement notifications (outstanding balance / minimum due), promotional offers, or balance-only inquiries.
         2. Fawri+ is an interbank transfer service in Bahrain. Do NOT classify Fawri+ as ordinary income or ordinary expense. \
         Specifically, "Fawri+ payment BHD..., ref: BIB... was credited to IBAN ending XXXX ... Balance BHD..." is a sender notification \
         meaning the outgoing transfer was credited to the recipient's IBAN -> transactionType="transfer_out", isIncome=false, category="transfers".
@@ -579,6 +579,14 @@ enum SMSImporter {
 
         guard var p = parsed else {
             return SMSImportOutcome(usedAI: usedAI, message: "No transaction found in this message.")
+        }
+
+        if let cur = p.currency?.trimmingCharacters(in: .whitespacesAndNewlines), !cur.isEmpty {
+            let normCur = SMSParser.normaliseCurrency(cur)
+            let localCur = SMSParser.normaliseCurrency(AppSettings.currency)
+            if normCur != localCur {
+                return SMSImportOutcome(message: "Skipped: Foreign currency transaction (\(normCur) is not \(localCur)).")
+            }
         }
 
         let cleanManualBank = manualBank?.trimmingCharacters(in: .whitespacesAndNewlines)

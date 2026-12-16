@@ -24,6 +24,7 @@ struct TimeMachineDashboardView: View {
     @State private var pinnedGroupID: String? = nil
     @State private var selectedGroup: FinancialEventGroup? = nil
     @State private var showAccountsFilter = false
+    @State private var excludedEventIDs: Set<String> = []
     @State private var scrubbedComparisonDay: Int? = nil
     @State private var aiInsight: PrimaryForecastInsight? = nil
     @State private var loadingAI = false
@@ -65,7 +66,8 @@ struct TimeMachineDashboardView: View {
             finance: f,
             period: period,
             currency: currency,
-            visaTransactions: visaTransactions
+            visaTransactions: visaTransactions,
+            excludedEventIDs: excludedEventIDs
         )
         let graphGroups = FinancialProjectionEngine.groupEvents(
             projection.events,
@@ -73,7 +75,7 @@ struct TimeMachineDashboardView: View {
             mergeCategoriesUnderBills: false
         )
         let listGroups = FinancialProjectionEngine.groupEvents(
-            projection.events,
+            projection.allEvents,
             period: period,
             mergeCategoriesUnderBills: true
         )
@@ -102,7 +104,11 @@ struct TimeMachineDashboardView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .sheet(item: $selectedGroup) { group in
-            ProjectionEventGroupSheet(group: group, currency: currency)
+            ProjectionEventGroupSheet(
+                group: group,
+                currency: currency,
+                excludedEventIDs: $excludedEventIDs
+            )
         }
         .sheet(isPresented: $showAccountsFilter) {
             TimeMachineAccountsSheet(
@@ -291,17 +297,43 @@ struct TimeMachineDashboardView: View {
                 .background(Theme.negative.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
+            if !excludedEventIDs.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "slider.horizontal.below.rectangle")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.cobalt)
+                    Text("What-if simulation: \(excludedEventIDs.count) paused")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.cobalt)
+                    Spacer()
+                    Button("Reset") {
+                        withAnimation(.snappy) {
+                            excludedEventIDs.removeAll()
+                        }
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.cobalt)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Theme.cobaltSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
             Divider()
 
             HStack(spacing: 12) {
                 miniStat("Current Amount", value: Money.format(p.startingBalance, currency), color: Theme.ink)
                 miniStat("Committed Left", value: Money.format(-p.committedOutflowsInWindow, currency, signed: p.committedOutflowsInWindow > 0), color: Theme.negative)
                 miniStat(
-                    "Variable Range",
-                    value: p.hasVariableBand
-                        ? "\(Money.format(p.bandLowEndBalance, currency))–\(Money.format(p.bandHighEndBalance, currency))"
-                        : "Low data",
-                    color: p.hasVariableBand ? Theme.cobalt : Theme.secondaryInk
+                    p.remainingEssentialBudgets > 0.005 ? "After Budgets" : "Variable Range",
+                    value: p.remainingEssentialBudgets > 0.005
+                        ? Money.format(p.projectedEndAfterBudgets, currency)
+                        : (p.hasVariableBand
+                            ? "\(Money.format(p.bandLowEndBalance, currency))–\(Money.format(p.bandHighEndBalance, currency))"
+                            : "Low data"),
+                    color: p.remainingEssentialBudgets > 0.005
+                        ? (p.projectedEndAfterBudgets < 0 ? Theme.negative : Theme.cobalt)
+                        : (p.hasVariableBand ? Theme.cobalt : Theme.secondaryInk)
                 )
             }
         }
@@ -608,9 +640,16 @@ struct TimeMachineDashboardView: View {
                 }
                 Spacer()
                 if let pt = scrubbedPoint {
-                    Text(Money.format(pt.balance, currency))
-                        .font(.subheadline.weight(.bold).monospacedDigit())
-                        .foregroundStyle(pt.balance < 0 ? Theme.negative : Theme.ink)
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(Money.format(pt.balance, currency))
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(pt.balance < 0 ? Theme.negative : Theme.ink)
+                        if p.hasVariableBand && !pt.isActual {
+                            Text("Est. \(Money.format(pt.expectedWithVariable, currency))")
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(pt.expectedWithVariable < 0 ? Theme.negative : Theme.cobalt)
+                        }
+                    }
                 }
             }
 
@@ -707,7 +746,8 @@ struct TimeMachineDashboardView: View {
                             AreaMark(
                                 x: .value("Date", pt.date),
                                 yStart: .value("BandLow", pt.bandLow),
-                                yEnd: .value("BandHigh", pt.bandHigh)
+                                yEnd: .value("BandHigh", pt.bandHigh),
+                                series: .value("AreaSeries", "VarBand")
                             )
                             .foregroundStyle(Theme.cobalt.opacity(0.14))
                             .interpolationMethod(.catmullRom)
@@ -723,12 +763,14 @@ struct TimeMachineDashboardView: View {
                         }
                     }
 
-                    // Committed projected balance area + dashed line
+                    // Committed projected balance area + shortfall zone + dashed line
                     ForEach(p.projectedPoints) { pt in
                         if !p.hasVariableBand {
                             AreaMark(
                                 x: .value("Date", pt.date),
-                                y: .value("Balance", pt.balance)
+                                yStart: .value("CommittedStart", min(0, pt.balance)),
+                                yEnd: .value("CommittedEnd", max(0, pt.balance)),
+                                series: .value("AreaSeries", "CommittedFill")
                             )
                             .foregroundStyle(
                                 LinearGradient(
@@ -740,6 +782,17 @@ struct TimeMachineDashboardView: View {
                             .interpolationMethod(.catmullRom)
                         }
 
+                        if p.lowestBalance < 0 {
+                            AreaMark(
+                                x: .value("Date", pt.date),
+                                yStart: .value("DeficitStart", min(0, pt.balance)),
+                                yEnd: .value("DeficitEnd", 0),
+                                series: .value("AreaSeries", "ShortfallZone")
+                            )
+                            .foregroundStyle(Theme.negative.opacity(0.16))
+                            .interpolationMethod(.catmullRom)
+                        }
+
                         LineMark(
                             x: .value("Date", pt.date),
                             y: .value("Balance", pt.balance),
@@ -748,6 +801,24 @@ struct TimeMachineDashboardView: View {
                         .foregroundStyle(p.lowestBalance < 0 ? Theme.negative : (p.payCycleStatus == .tight ? Theme.warning : Theme.cobalt))
                         .lineStyle(StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
                         .interpolationMethod(.catmullRom)
+                    }
+
+                    // Today divider separating past Actual line from future projection
+                    let todayMarker = Calendar.current.startOfDay(for: p.now)
+                    if todayMarker >= minChartDate && todayMarker < maxChartDate {
+                        RuleMark(x: .value("Today", todayMarker))
+                            .foregroundStyle(Theme.secondaryInk.opacity(0.38))
+                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                            .annotation(position: .top, spacing: 2, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) {
+                                if scrubbedPoint == nil {
+                                    Text("Today")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(Theme.secondaryInk)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(Theme.track.opacity(0.9), in: Capsule())
+                                }
+                            }
                     }
 
                     // Visible zero line scaled to the cycle
@@ -895,13 +966,18 @@ struct TimeMachineDashboardView: View {
             Text(pt.date.formatted(.dateTime.month(.abbreviated).day()))
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(Theme.secondaryInk)
-            Text(Money.format(pt.balance, currency))
+            Text("Committed: \(Money.format(pt.balance, currency))")
                 .font(.caption.weight(.bold).monospacedDigit())
                 .foregroundStyle(pt.balance < 0 ? Theme.negative : Theme.ink)
-            if p.hasVariableBand && !pt.isActual && abs(pt.bandHigh - pt.bandLow) > 0.01 {
-                Text("Var: \(Money.format(pt.bandLow, currency))–\(Money.format(pt.bandHigh, currency))")
-                    .font(.system(size: 10, weight: .medium).monospacedDigit())
-                    .foregroundStyle(Theme.cobalt)
+            if p.hasVariableBand && !pt.isActual {
+                Text("Expected: \(Money.format(pt.expectedWithVariable, currency))")
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(pt.expectedWithVariable < 0 ? Theme.negative : Theme.cobalt)
+                if abs(pt.bandHigh - pt.bandLow) > 0.01 {
+                    Text("Range: \(Money.format(pt.bandLow, currency))–\(Money.format(pt.bandHigh, currency))")
+                        .font(.system(size: 9, weight: .medium).monospacedDigit())
+                        .foregroundStyle(Theme.secondaryInk)
+                }
             }
             ForEach(Array(dayItems)) { ev in
                 Text("\(ev.title): \(Money.format(ev.signedImpact, currency, signed: true))")
@@ -1048,45 +1124,80 @@ struct TimeMachineDashboardView: View {
                     .foregroundStyle(Theme.secondaryInk)
             } else {
                 ForEach(eventGroups.prefix(15)) { grp in
-                    Button {
-                        selectedGroup = grp
-                    } label: {
-                        HStack(spacing: 10) {
-                            IconBadge(symbol: grp.symbol, color: eventColor(grp.primaryKind), size: 32)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(grp.title)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(Theme.ink)
-                                        .lineLimit(1)
-                                    if grp.events.count > 1 {
-                                        Text("\(grp.events.count)")
-                                            .font(.caption2.weight(.bold).monospacedDigit())
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(Theme.track, in: Capsule())
-                                            .foregroundStyle(Theme.secondaryInk)
+                    let groupIDs = grp.events.map(\.id)
+                    let isGroupPaused = !groupIDs.isEmpty && groupIDs.allSatisfy { excludedEventIDs.contains($0) }
+                    HStack(spacing: 10) {
+                        Button {
+                            selectedGroup = grp
+                        } label: {
+                            HStack(spacing: 10) {
+                                IconBadge(symbol: grp.symbol, color: isGroupPaused ? Theme.secondaryInk : eventColor(grp.primaryKind), size: 32)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(grp.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(isGroupPaused ? Theme.secondaryInk : Theme.ink)
+                                            .strikethrough(isGroupPaused)
+                                            .lineLimit(1)
+                                        if grp.events.count > 1 {
+                                            Text("\(grp.events.count)")
+                                                .font(.caption2.weight(.bold).monospacedDigit())
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Theme.track, in: Capsule())
+                                                .foregroundStyle(Theme.secondaryInk)
+                                        }
+                                        if isGroupPaused {
+                                            Text("Paused")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Theme.track, in: Capsule())
+                                                .foregroundStyle(Theme.secondaryInk)
+                                        }
+                                    }
+                                    Text(grp.dateLabel)
+                                        .font(.caption2)
+                                        .foregroundStyle(Theme.secondaryInk)
+                                }
+                                Spacer()
+                                if grp.totalAmount > 0 {
+                                    Text(Money.format(grp.totalSignedImpact != 0 ? grp.totalSignedImpact : grp.totalAmount, currency, signed: grp.totalSignedImpact != 0))
+                                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(isGroupPaused ? Theme.secondaryInk : (grp.totalSignedImpact > 0 ? Theme.positive : Theme.ink))
+                                        .strikethrough(isGroupPaused)
+                                } else {
+                                    Text("Plan")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Theme.secondaryInk)
+                                }
+                            }
+                            .opacity(isGroupPaused ? 0.65 : 1.0)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if grp.totalSignedImpact != 0 {
+                            Button {
+                                withAnimation(.snappy) {
+                                    if isGroupPaused {
+                                        for id in groupIDs { excludedEventIDs.remove(id) }
+                                    } else {
+                                        for id in groupIDs { excludedEventIDs.insert(id) }
                                     }
                                 }
-                                Text(grp.dateLabel)
-                                    .font(.caption2)
-                                    .foregroundStyle(Theme.secondaryInk)
+                            } label: {
+                                Image(systemName: isGroupPaused ? "eye.slash" : "eye")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(isGroupPaused ? Theme.secondaryInk : Theme.cobalt)
+                                    .padding(6)
+                                    .background(Theme.track.opacity(0.55), in: Circle())
                             }
-                            Spacer()
-                            if grp.totalAmount > 0 {
-                                Text(Money.format(grp.totalSignedImpact != 0 ? grp.totalSignedImpact : grp.totalAmount, currency, signed: grp.totalSignedImpact != 0))
-                                    .font(.subheadline.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(grp.totalSignedImpact > 0 ? Theme.positive : Theme.ink)
-                            } else {
-                                Text("Plan")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(Theme.secondaryInk)
-                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(isGroupPaused ? "Include in forecast" : "Pause in forecast")
                         }
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .padding(.vertical, 2)
                 }
             }
         }
@@ -1131,6 +1242,7 @@ struct TimeMachineDashboardView: View {
 private struct ProjectionEventGroupSheet: View {
     let group: FinancialEventGroup
     let currency: String
+    @Binding var excludedEventIDs: Set<String>
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -1148,21 +1260,40 @@ private struct ProjectionEventGroupSheet: View {
                         }
                     }
                 }
-                Section("Included Events") {
+                Section("Included Events (What-If Toggle)") {
                     ForEach(group.events) { ev in
+                        let isPaused = excludedEventIDs.contains(ev.id)
                         VStack(alignment: .leading, spacing: 4) {
-                            HStack {
+                            HStack(spacing: 8) {
                                 Text(ev.title)
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Theme.ink)
+                                    .foregroundStyle(isPaused ? Theme.secondaryInk : Theme.ink)
+                                    .strikethrough(isPaused)
                                 Spacer()
                                 if ev.amount > 0 {
                                     Text(Money.format(ev.signedImpact != 0 ? ev.signedImpact : ev.amount, currency, signed: ev.signedImpact != 0))
                                         .font(.subheadline.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(ev.signedImpact > 0 ? Theme.positive : Theme.ink)
+                                        .foregroundStyle(isPaused ? Theme.secondaryInk : (ev.signedImpact > 0 ? Theme.positive : Theme.ink))
+                                        .strikethrough(isPaused)
+                                }
+                                if ev.signedImpact != 0 {
+                                    Button {
+                                        if isPaused {
+                                            excludedEventIDs.remove(ev.id)
+                                        } else {
+                                            excludedEventIDs.insert(ev.id)
+                                        }
+                                    } label: {
+                                        Image(systemName: isPaused ? "eye.slash" : "eye")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(isPaused ? Theme.secondaryInk : Theme.cobalt)
+                                            .padding(6)
+                                            .background(Theme.track.opacity(0.6), in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
-                            Text("\(ev.date.formatted(.dateTime.month(.abbreviated).day().year())) · \(ev.kind.title)")
+                            Text("\(ev.date.formatted(.dateTime.month(.abbreviated).day().year())) · \(ev.kind.title)\(isPaused ? " · Paused in forecast" : "")")
                                 .font(.caption2)
                                 .foregroundStyle(Theme.secondaryInk)
                             if !ev.explanation.isEmpty {

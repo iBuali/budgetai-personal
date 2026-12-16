@@ -4109,4 +4109,116 @@ struct BudgetAITests {
         )
         #expect(TransactionRuleStore.shared.matches(rule: cardDigitsRule, context: murabahaCtx) == false)
     }
+
+    @Test func foreignCurrencyTransactionsAreIgnoredWithoutAffectingLocalBalances() async throws {
+        let schema = Schema(BudgetModels.all)
+        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: [config])
+        let context = ModelContext(container)
+
+        let ila = Account(name: "ila", kind: .bank, institution: "ila", balance: 880.474, emoji: "🏦", smsMatch: "3999", iban: "BH65ABCO18669779101101")
+        context.insert(ila)
+        try context.save()
+
+        // 1. Exact foreign-currency SMS from ila USD account with USD balance must be ignored cleanly
+        let usdSMS = """
+        ilabank
+        Purchase at OPENAI CHATGPT SUBSCR SAN FRANCISCO US using card ****3999 for USD 7.25 on 15/12/2026 09:46 debited from USD Ac Balance USD 6.25 Enquiry 17123456
+        """
+        #expect(SMSParser.nonTransactionReason(usdSMS, primaryCurrency: "BHD") != nil)
+        #expect(SMSParser.parse(usdSMS, sender: "ilabank", context: context) == nil)
+        let usdOutcome = await SMSImporter.importText(usdSMS, context: context, forceApprove: true)
+        #expect(usdOutcome.transaction == nil)
+
+        // Verify no transaction was recorded and ila BHD balance remained untouched
+        let txsAfterUSD = try context.fetch(FetchDescriptor<MoneyTransaction>())
+        #expect(txsAfterUSD.isEmpty)
+        #expect(abs(ila.balance - 880.474) < 0.001)
+
+        // 2. Foreign-currency SMS / symbol / notification without local BHD equivalent must also be ignored
+        let eurSMS = "Purchase at AMAZON.DE using card ****3999 for EUR 24.99 on 15/12/2026 10:15"
+        let symbolSMS = "Purchase at OPENAI using card ****3999 for $7.25 on 15/12/2026 10:15"
+        let usdNotif = "FAWRI+ Payment - USD 15.0 was credited:\nFrom IBAN: BH65ABCO******1101\nTo IBAN: BH79ABCO******1001\nCredited on: 15/12/2026 10:15"
+        #expect(SMSParser.nonTransactionReason(eurSMS, primaryCurrency: "BHD") != nil)
+        #expect(SMSParser.nonTransactionReason(symbolSMS, primaryCurrency: "BHD") != nil)
+        #expect(SMSParser.nonTransactionReason(usdNotif, primaryCurrency: "BHD") != nil)
+        let notifOutcome = await SMSImporter.importCapture(
+            TransactionCaptureInput(source: .bankNotification, title: "BenefitPay", body: usdNotif, sourceAppIdentifier: "BenefitPay"),
+            context: context
+        )
+        #expect(notifOutcome.transaction == nil)
+
+        // 3. When an SMS settles in local BHD alongside the foreign quote, the BHD amount is imported accurately
+        let settledBHDSMS = "Purchase at OPENAI for USD 7.25 (BHD 2.740) using card ****3999 on 15/12/2026 11:00 debited from BHD Ac Balance BHD 877.734"
+        #expect(SMSParser.nonTransactionReason(settledBHDSMS, primaryCurrency: "BHD") == nil)
+        let bhdOutcome = await SMSImporter.importText(settledBHDSMS, context: context, forceApprove: true)
+        let importedTx = try #require(bhdOutcome.transaction)
+        #expect(abs(importedTx.amount - 2.740) < 0.001)
+        #expect(abs(ila.balance - 877.734) < 0.001)
+    }
+
+    @Test func creditCardStatementNotificationsAreClassifiedAndIgnoredSafely() async throws {
+        let schema = Schema(BudgetModels.all)
+        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: [config])
+        let context = ModelContext(container)
+
+        let bank = Account(name: "BisB Checking", kind: .bank, institution: "BisB", balance: 1200.000, emoji: "🏦", smsMatch: "3876")
+        let visa = Account(name: "Visa Infinite", kind: .creditCard, institution: "BisB", balance: 450.000, emoji: "💳", smsMatch: "4821")
+        context.insert(bank)
+        context.insert(visa)
+        try context.save()
+
+        let financeBefore = Finance(transactions: [], accounts: [bank, visa])
+        let spendableBefore = financeBefore.spendableCash
+
+        // 1. User's exact VISA INFINITE statement example + diverse issuer statement variants
+        let statementMessages = [
+            "Your VISA INFINITE statement has been issued. The outstanding balance is BD1499.954 & the minimum due is BD75.000.",
+            "Your Credit Card statement for Dec 2026 is ready. Total due: BHD 450.000, Minimum due: BHD 22.500, Due date: 05/01/2027.",
+            "Your VISA PLATINUM e-statement has been generated. Statement balance BHD 1,200.000. Min. payment BHD 60.000.",
+            "CrediMax: Your card ****4821 monthly statement is issued. Outstanding Balance: BHD 250.000, Minimum Payment Due: BHD 12.500.",
+            "BisB Card statement generated for card ****4821. Total due BHD 180.000, min due BHD 9.000.",
+            "تم إصدار كشف حساب بطاقتك الائتمانية فيزا. الرصيد المستحق 500.000 د.ب والحد الأدنى للسداد 25.000 د.ب"
+        ]
+
+        for msg in statementMessages {
+            #expect(SMSParser.classifyNonTransaction(msg, primaryCurrency: "BHD") == .creditCardStatement)
+            #expect(SMSParser.isCreditCardStatement(msg) == true)
+            #expect(SMSParser.nonTransactionReason(msg, primaryCurrency: "BHD")?.contains("CREDIT_CARD_STATEMENT") == true)
+            #expect(SMSParser.parse(msg, context: context) == nil)
+            let outcome = await SMSImporter.importText(msg, context: context, forceApprove: true)
+            #expect(outcome.transaction == nil)
+        }
+
+        // Verify zero transactions created, balances untouched, Safe to Spend unaffected
+        let txs = try context.fetch(FetchDescriptor<MoneyTransaction>())
+        #expect(txs.isEmpty)
+        #expect(abs(bank.balance - 1200.000) < 0.0001)
+        #expect(abs(visa.balance - 450.000) < 0.0001)
+        let financeAfter = Finance(transactions: txs, accounts: [bank, visa])
+        #expect(abs(financeAfter.spendableCash - spendableBefore) < 0.0001)
+
+        // 2. Ensure actual credit card purchase, payment, and refund continue processing normally
+        let purchaseSMS = "Purchase at CARREFOUR for BHD 25.000 using your VISA INFINITE card ****4821 on 15/12/2026 12:00. Avl Bal BHD 4,975.000"
+        #expect(SMSParser.classifyNonTransaction(purchaseSMS, primaryCurrency: "BHD") == nil)
+        let purchaseOutcome = await SMSImporter.importText(purchaseSMS, context: context, forceApprove: true)
+        let purchaseTx = try #require(purchaseOutcome.transaction)
+        #expect(purchaseTx.accountID == visa.id)
+        #expect(abs(purchaseTx.amount - 25.000) < 0.0001)
+
+        let paymentSMS = "Dear ISA, Thank you for paying BHD 100.000 on 15/12 for your VISA INFINITE card. Available Bal BHD 5000. Tel 17515151"
+        #expect(SMSParser.classifyNonTransaction(paymentSMS, primaryCurrency: "BHD") == nil)
+        let paymentOutcome = await SMSImporter.importText(paymentSMS, context: context, forceApprove: true)
+        let paymentTx = try #require(paymentOutcome.transaction)
+        #expect(paymentTx.category == .visaTransfer)
+        #expect(paymentTx.toAccountID == visa.id)
+
+        let refundSMS = "Refund of BHD 10.000 credited to your VISA card ****4821 from CARREFOUR on 15/12/2026 14:00"
+        #expect(SMSParser.classifyNonTransaction(refundSMS, primaryCurrency: "BHD") == nil)
+        let refundOutcome = await SMSImporter.importText(refundSMS, context: context, forceApprove: true)
+        let refundTx = try #require(refundOutcome.transaction)
+        #expect(refundTx.isIncome == true)
+        #expect(abs(refundTx.amount - 10.000) < 0.0001)
+    }
 }

@@ -516,13 +516,23 @@ struct ParsedSMS {
     }
 }
 
+/// Classification for informational or non-transaction bank alerts that must not create transactions or modify balances.
+enum SMSAlertClassification: String, CaseIterable, Codable, Sendable {
+    case otp = "OTP"
+    case declined = "DECLINED"
+    case creditCardStatement = "CREDIT_CARD_STATEMENT"
+    case informational = "INFORMATIONAL"
+    case foreignCurrency = "FOREIGN_CURRENCY"
+}
+
 // MARK: - Deterministic SMS Parser
 
 /// Deterministic Bahrain & GCC bank SMS parser with bank-specific rules, Fawri+ direction analysis,
 /// reference/IBAN extraction, confidence scoring, and user correction learning.
 enum SMSParser {
-    private static let englishCodes = "BHD|BD|SAR|SR|AED|DHS|DH|KWD|KD|QAR|QR|OMR|RO|USD|EUR|GBP|INR|EGP|JOD|PKR"
-    private static let arabicCodes = "د\\.ب\\.?|دينار بحريني|ر\\.س\\.?|ريال سعودي|ريال|د\\.إ\\.?|درهم|د\\.ك\\.?|دينار كويتي|ر\\.ق\\.?|ريال قطري|ر\\.ع\\.?|ريال عماني|دولار"
+    private static let englishCodes = "BHD|BD|SAR|SR|AED|DHS|DH|KWD|KD|QAR|QR|OMR|RO|USD|EUR|GBP|INR|EGP|JOD|PKR|CHF|CAD|AUD|NZD|JPY|CNY|RMB|SGD|MYR|THB|HKD|SEK|NOK|DKK"
+    private static let arabicCodes = "د\\.ب\\.?|دينار بحريني|ر\\.س\\.?|ريال سعودي|ريال|د\\.إ\\.?|درهم|د\\.ك\\.?|دينار كويتي|ر\\.ق\\.?|ريال قطري|ر\\.ع\\.?|ريال عماني|دولار(?:\\s+أمريكي|\\s+امريكي)?|يورو|جنيه\\s*(?:إسترليني|استرليني|مصري)?"
+    private static let currencySymbolPattern = "(?:US\\$|CA\\$|AU\\$|NZ\\$|HK\\$|S\\$|\\$|€|£|¥|₹)"
     private static var allCurrencyPattern: String { "(?:\(englishCodes)|\(arabicCodes))" }
 
     /// Normalizes Eastern Arabic / Persian digits (٠-٩ / ۰-۹) and punctuation to standard ASCII.
@@ -548,8 +558,8 @@ enum SMSParser {
         return String(out)
     }
 
-    /// Returns a human-readable reason if the SMS is an OTP, declined transaction, or non-transaction alert.
-    static func nonTransactionReason(_ raw: String) -> String? {
+    /// Classifies informational or non-transaction bank alerts (OTPs, declined alerts, credit card statements, etc.).
+    static func classifyNonTransaction(_ raw: String, primaryCurrency: String = AppSettings.currency) -> SMSAlertClassification? {
         let text = normalizeText(raw).lowercased()
 
         let otpKeywords = [
@@ -560,7 +570,7 @@ enum SMSParser {
             "لا تشارك الرمز", "لا تشارك هذا الرمز", "رمز الأمان", "كود التفعيل"
         ]
         if otpKeywords.contains(where: { text.contains($0) }) {
-            return "Skipped: OTP / verification code message."
+            return .otp
         }
 
         let declinedKeywords = [
@@ -569,7 +579,11 @@ enum SMSParser {
             "تم رفض", "عملية مرفوضة", "مرفوضة", "فشلت العملية", "رصيد غير كاف", "غير كافي", "بطاقة موقوفة"
         ]
         if declinedKeywords.contains(where: { text.contains($0) }) {
-            return "Skipped: Declined or failed transaction alert."
+            return .declined
+        }
+
+        if isCreditCardStatement(raw) {
+            return .creditCardStatement
         }
 
         let infoOnlyKeywords = [
@@ -578,7 +592,130 @@ enum SMSParser {
             "تم تسجيل الدخول", "إضافة مستفيد", "تفعيل مستفيد", "كشف الحساب"
         ]
         if infoOnlyKeywords.contains(where: { text.contains($0) }) {
+            return .informational
+        }
+
+        if foreignTransactionReason(raw, primaryCurrency: primaryCurrency) != nil {
+            return .foreignCurrency
+        }
+
+        return nil
+    }
+
+    /// Returns true for informational credit card statement notifications (e.g. statement issued,
+    /// outstanding balance, and minimum payment due) without misclassifying actual card purchases, payments, or refunds.
+    static func isCreditCardStatement(_ raw: String) -> Bool {
+        let text = normalizeText(raw).replacingOccurrences(of: "\n", with: " ").lowercased()
+        guard !text.isEmpty else { return false }
+
+        // Preserve actual credit card payments, purchases, cash advances, and refunds
+        let hasActualPaidConfirmation = text.contains("thank you for paying")
+            || text.contains("thank you for your payment")
+            || text.range(of: "\\bpayment\\b.{0,40}\\b(?:received|credited|processed|confirmed|towards|successful|completed)\\b", options: .regularExpression) != nil
+            || text.range(of: "\\b(?:received|credited|processed|confirmed)\\b.{0,30}\\bpayment\\b", options: .regularExpression) != nil
+            || text.contains("شكراً لسدادك") || text.contains("شكرا لسدادك") || text.contains("تم سداد") || text.contains("تم استلام الدفعة")
+
+        let hasPurchaseOrRefund = text.range(
+            of: "\\b(?:purchase\\s+(?:at|of)|pos\\s+purchase|online\\s+purchase|was\\s+used\\s+(?:at|for)|cash\\s+advance|atm\\s+withdrawal|refund|reversal|reversed)\\b|تم شراء|عملية شراء|استرداد",
+            options: .regularExpression
+        ) != nil
+
+        if hasActualPaidConfirmation || hasPurchaseOrRefund {
+            return false
+        }
+
+        let hasCardContext = text.range(
+            of: "\\b(?:visa|mastercard|master\\s*card|amex|american\\s+express|diners|credimax|credit\\s*card|platinum|signature|infinite|gold\\s+card|titanium|world\\s+elite|rewards\\s+card|card\\s*(?:ending|no\\.?|\\*+))\\b|البطاقة\\s*الائتمانية|بطاقة\\s*(?:فيزا|ماستركارد|ائتمان)|بطاقتك",
+            options: .regularExpression
+        ) != nil
+
+        let hasStatementPhrase = text.range(
+            of: "\\b(?:e-?statement|estatement|billing\\s+statement|monthly\\s+statement|card\\s+statement)\\b|\\bstatement\\b.{0,40}\\b(?:has\\s+been\\s+issued|was\\s+issued|is\\s+issued|issued|is\\s+ready|ready|has\\s+been\\s+generated|generated|is\\s+available|available|balance|due|summary|period|cycle)\\b|كشف\\s*(?:الحساب|حساب\\s*(?:البطاقة|بطاقتك))",
+            options: .regularExpression
+        ) != nil
+
+        let hasOutstandingPhrase = text.range(
+            of: "\\b(?:outstanding\\s+balance|total\\s+(?:amount\\s+)?due|total\\s+outstanding|statement\\s+balance|new\\s+statement\\s+balance)\\b|الرصيد\\s*المستحق|المبلغ\\s*المستحق",
+            options: .regularExpression
+        ) != nil
+
+        let hasMinimumDuePhrase = text.range(
+            of: "\\b(?:minimum\\s+(?:amount\\s+|payment\\s+)?due|min\\.?\\s*(?:payment|amt|amount)?\\s*due|minimum\\s+payment\\b.{0,20}\\bdue|payment\\s+due\\s+date)\\b|الحد\\s*الأدنى\\s*(?:للدفع|للسداد)",
+            options: .regularExpression
+        ) != nil
+
+        let hasStatementAmountsPhrase = hasOutstandingPhrase || hasMinimumDuePhrase
+
+        if hasCardContext && (hasStatementPhrase || hasStatementAmountsPhrase) {
+            return true
+        }
+        if hasStatementPhrase && hasStatementAmountsPhrase {
+            return true
+        }
+        if hasOutstandingPhrase && hasMinimumDuePhrase {
+            return true
+        }
+
+        return false
+    }
+
+    /// Returns a human-readable reason if the SMS is an OTP, declined transaction, credit card statement, foreign-currency transaction, or non-transaction alert.
+    static func nonTransactionReason(_ raw: String, primaryCurrency: String = AppSettings.currency) -> String? {
+        guard let kind = classifyNonTransaction(raw, primaryCurrency: primaryCurrency) else {
+            return nil
+        }
+        switch kind {
+        case .otp:
+            return "Skipped: OTP / verification code message."
+        case .declined:
+            return "Skipped: Declined or failed transaction alert."
+        case .creditCardStatement:
+            return "Skipped [\(SMSAlertClassification.creditCardStatement.rawValue)]: Credit card statement notification (informational only, no transaction created)."
+        case .informational:
             return "Skipped: Informational bank alert (not a transaction)."
+        case .foreignCurrency:
+            return foreignTransactionReason(raw, primaryCurrency: primaryCurrency)
+                ?? "Skipped: Foreign currency transaction."
+        }
+    }
+
+    /// Returns a skip reason when an SMS or bank notification represents a foreign-currency account/transaction
+    /// (for example `debited from USD Ac Balance USD 6.25` or `for USD 7.25` without a local-currency equivalent).
+    static func foreignTransactionReason(_ raw: String, primaryCurrency: String = AppSettings.currency) -> String? {
+        let normalized = normalizeText(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+        let singleLine = normalized.replacingOccurrences(of: "\n", with: " ")
+        let localCurrency = normaliseCurrency(primaryCurrency)
+
+        // 1. Explicit foreign-currency account wording (e.g. "debited from USD Ac", "credited to EUR Account")
+        let foreignAcctPattern = "(?i)\\b(?:debited\\s+from|credited\\s+to|from|to)\\s+(?:your\\s+)?(\(allCurrencyPattern))\\s+(?:ac|acc|account|a/c|wallet)\\b"
+        if let regex = try? NSRegularExpression(pattern: foreignAcctPattern) {
+            let matches = regex.matches(in: singleLine, range: NSRange(singleLine.startIndex..., in: singleLine))
+            for m in matches {
+                if let r = Range(m.range(at: 1), in: singleLine) {
+                    let acctCurrency = normaliseCurrency(String(singleLine[r]))
+                    if !acctCurrency.isEmpty && acctCurrency != localCurrency {
+                        return "Skipped: Foreign currency account transaction (\(acctCurrency) is not \(localCurrency))."
+                    }
+                }
+            }
+        }
+
+        // 2. Balance clause reported in a foreign currency (e.g. "Balance USD 6.25")
+        if let bal = balanceWithCurrency(in: singleLine),
+           let balCur = bal.currency,
+           balCur != localCurrency {
+            return "Skipped: Foreign currency balance (\(balCur) is not \(localCurrency))."
+        }
+
+        // 3. Transaction amount currency check outside the balance clause
+        let withoutBal = strippingBalanceClause(from: singleLine)
+        let explicitAmounts = explicitCurrencyAmounts(in: withoutBal)
+        if !explicitAmounts.isEmpty {
+            let hasLocalAmount = explicitAmounts.contains { $0.1 == localCurrency }
+            if !hasLocalAmount, let firstForeign = explicitAmounts.first?.1 {
+                return "Skipped: Foreign currency transaction (\(firstForeign) is not \(localCurrency))."
+            }
         }
 
         return nil
@@ -2410,22 +2547,31 @@ enum SMSParser {
     /// Extracts available/reported balance in both English and Arabic formats:
     /// "Balance BHD263.195", "Avl Bal BHD 1,234.500", "Available balance: 980.250", "الرصيد المتاح: 120.500 د.ب"
     static func balance(in raw: String) -> Double? {
+        balanceWithCurrency(in: raw)?.value
+    }
+
+    private static func balanceWithCurrency(in raw: String) -> (value: Double, currency: String?)? {
         let text = normalizeText(raw).replacingOccurrences(of: "\n", with: " ")
         let balLabels = "(?:avl\\.?\\s*bal(?:ance)?|available\\s*(?:bal(?:ance)?)?|a/c\\s*bal(?:ance)?|current\\s*bal(?:ance)?|new\\s*bal(?:ance)?|bal(?:ance)?|الرصيد\\s*المتاح|الرصيد\\s*الحالي|الرصيد\\s*الفعلي|إجمالي\\s*الرصيد|رصيدك|الرصيد)"
-        let patterns = [
-            // Currency before number: "Balance BHD263.195", "Avl Bal: BHD 1,234.500"
-            "(?i)\\b\(balLabels)\\s*(?:is|:|-|=)?\\s*(?:\(allCurrencyPattern))\\s*\\.?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)",
+        let specs: [(pattern: String, currencyGroup: Int?, valueGroup: Int)] = [
+            // Currency before number: "Balance BHD263.195", "Balance USD 6.25"
+            ("(?i)\\b\(balLabels)\\s*(?:is|:|-|=)?\\s*(\(allCurrencyPattern))\\s*\\.?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)", 1, 2),
             // Number before currency: "الرصيد المتاح 1,234.500 د.ب"
-            "(?i)\\b\(balLabels)\\s*(?:is|:|-|=)?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*(?:\(allCurrencyPattern))",
+            ("(?i)\\b\(balLabels)\\s*(?:is|:|-|=)?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*(\(allCurrencyPattern))", 2, 1),
+            // Symbol before number: "Balance $6.25"
+            ("(?i)\\b\(balLabels)\\s*(?:is|:|-|=)?\\s*(\(currencySymbolPattern))\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)", 1, 2),
             // Label with colon/is followed by decimal number without repeated currency: "Avl Bal: 263.195"
-            "(?i)\\b\(balLabels)\\s*(?:is|:|=)\\s*([0-9][0-9,]*\\.[0-9]{2,3})\\b"
+            ("(?i)\\b\(balLabels)\\s*(?:is|:|=)\\s*([0-9][0-9,]*\\.[0-9]{2,3})\\b", nil, 1)
         ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+        for spec in specs {
+            guard let regex = try? NSRegularExpression(pattern: spec.pattern) else { continue }
             let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
-            if let last = matches.last, let r = Range(last.range(at: 1), in: text),
-               let v = Money.parse(String(text[r])) {
-                return v
+            if let last = matches.last, let valRange = Range(last.range(at: spec.valueGroup), in: text),
+               let v = Money.parse(String(text[valRange])) {
+                let cur: String? = spec.currencyGroup.flatMap { grp in
+                    Range(last.range(at: grp), in: text).map { normaliseCurrency(String(text[$0])) }
+                }
+                return (v, cur)
             }
         }
         return nil
@@ -2625,53 +2771,68 @@ enum SMSParser {
         return (nil, extractedTime)
     }
 
-    static func amount(in raw: String) -> (Double, String?)? {
-        let text = normalizeText(raw).replacingOccurrences(of: "\n", with: " ")
-
-        // Strip out the "Balance / Avl Bal / الرصيد المتاح" clause when searching for the transaction amount
-        // so reported account balance is never mistaken for the transaction amount.
-        let withoutBalance = text.replacingOccurrences(
-            of: "(?i)\\b(?:avl\\.?\\s*bal(?:ance)?|available\\s*bal(?:ance)?|a/c\\s*bal(?:ance)?|current\\s*bal(?:ance)?|new\\s*bal(?:ance)?|bal(?:ance)?|الرصيد\\s*المتاح|الرصيد\\s*الحالي|الرصيد\\s*الفعلي|إجمالي\\s*الرصيد|رصيدك|الرصيد)\\s*(?:is|:|-|=)?\\s*(?:\(allCurrencyPattern))?\\s*\\.?\\s*[0-9][0-9,]*(?:\\.[0-9]+)?\\s*(?:\(allCurrencyPattern))?",
+    private static func strippingBalanceClause(from text: String) -> String {
+        text.replacingOccurrences(
+            of: "(?i)\\b(?:avl\\.?\\s*bal(?:ance)?|available\\s*(?:bal(?:ance)?)?|a/c\\s*bal(?:ance)?|current\\s*bal(?:ance)?|new\\s*bal(?:ance)?|bal(?:ance)?|الرصيد\\s*المتاح|الرصيد\\s*الحالي|الرصيد\\s*الفعلي|إجمالي\\s*الرصيد|رصيدك|الرصيد)\\s*(?:is|:|-|=)?\\s*(?:\(allCurrencyPattern)|\(currencySymbolPattern))?\\s*\\.?\\s*[0-9][0-9,]*(?:\\.[0-9]+)?\\s*(?:\(allCurrencyPattern))?",
             with: " ",
             options: .regularExpression
         )
+    }
+
+    private static func explicitCurrencyAmounts(in target: String) -> [(Double, String)] {
+        var labeledMatches: [(Double, String)] = []
+        var generalMatches: [(Double, String)] = []
+
+        // 1. Explicit labeled amount: "payment BHD3.000", "Amount: BHD 12.500", "for $7.25", "مبلغ: 12.500 د.ب"
+        let labeledSpecs: [(pattern: String, curGroup: Int, numGroup: Int)] = [
+            ("(?i)(?:amount|amt|payment|transfer|for|of|with|مبلغ|بمبلغ|مقداره|بقيمة|خصم|إيداع|ايداع|شراء)\\s*(?:is|:|-|=)?\\s*(\(allCurrencyPattern))\\s*\\.?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)", 1, 2),
+            ("(?i)(?:amount|amt|payment|transfer|for|of|with|مبلغ|بمبلغ|مقداره|بقيمة|خصم|إيداع|ايداع|شراء)\\s*(?:is|:|-|=)?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*(\(allCurrencyPattern))", 2, 1),
+            ("(?i)(?:amount|amt|payment|transfer|for|of|with|مبلغ|بمبلغ|مقداره|بقيمة|خصم|إيداع|ايداع|شراء)\\s*(?:is|:|-|=)?\\s*(\(currencySymbolPattern))\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)", 1, 2)
+        ]
+        for spec in labeledSpecs {
+            guard let regex = try? NSRegularExpression(pattern: spec.pattern) else { continue }
+            for match in regex.matches(in: target, range: NSRange(target.startIndex..., in: target)) {
+                if let rCur = Range(match.range(at: spec.curGroup), in: target),
+                   let rNum = Range(match.range(at: spec.numGroup), in: target),
+                   let val = Money.parse(String(target[rNum])), val > 0 {
+                    labeledMatches.append((val, normaliseCurrency(String(target[rCur]))))
+                }
+            }
+        }
+
+        // 2. General currency + number (e.g. "BHD3.000", "BHD 3.000", "$7.25") or number + currency ("3.000 BHD", "3.000 د.ب")
+        let generalSpecs: [(pattern: String, curGroup: Int, numGroup: Int)] = [
+            ("(?i)(?:^|\\s|:|\\()(\(allCurrencyPattern))\\s*\\.?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)", 1, 2),
+            ("(?i)\\b([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*(\(allCurrencyPattern))(?:\\b|\\s|$|\\.|،|,)", 2, 1),
+            ("(?i)(?:^|\\s|:|\\(|/)(\(currencySymbolPattern))\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)", 1, 2)
+        ]
+        for spec in generalSpecs {
+            guard let regex = try? NSRegularExpression(pattern: spec.pattern) else { continue }
+            for match in regex.matches(in: target, range: NSRange(target.startIndex..., in: target)) {
+                if let rCur = Range(match.range(at: spec.curGroup), in: target),
+                   let rNum = Range(match.range(at: spec.numGroup), in: target),
+                   let val = Money.parse(String(target[rNum])), val > 0 {
+                    generalMatches.append((val, normaliseCurrency(String(target[rCur]))))
+                }
+            }
+        }
+
+        return labeledMatches + generalMatches
+    }
+
+    static func amount(in raw: String, preferredCurrency: String = AppSettings.currency) -> (Double, String?)? {
+        let text = normalizeText(raw).replacingOccurrences(of: "\n", with: " ")
+        let localCurrency = normaliseCurrency(preferredCurrency)
+        let withoutBalance = strippingBalanceClause(from: text)
 
         let searchTargets = [withoutBalance, text]
         for target in searchTargets {
-            // 1. Explicit labeled amount: "payment BHD3.000", "Amount: BHD 12.500", "مبلغ: 12.500 د.ب"
-            let labeledPatterns = [
-                "(?i)(?:amount|amt|payment|transfer|for|of|with|مبلغ|بمبلغ|مقداره|بقيمة|خصم|إيداع|ايداع|شراء)\\s*(?:is|:|-|=)?\\s*(\(allCurrencyPattern))\\s*\\.?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)",
-                "(?i)(?:amount|amt|payment|transfer|for|of|with|مبلغ|بمبلغ|مقداره|بقيمة|خصم|إيداع|ايداع|شراء)\\s*(?:is|:|-|=)?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*(\(allCurrencyPattern))"
-            ]
-            for (idx, pattern) in labeledPatterns.enumerated() {
-                if let regex = try? NSRegularExpression(pattern: pattern),
-                   let match = regex.firstMatch(in: target, range: NSRange(target.startIndex..., in: target)),
-                   let r1 = Range(match.range(at: 1), in: target),
-                   let r2 = Range(match.range(at: 2), in: target) {
-                    let numStr = idx == 0 ? String(target[r2]) : String(target[r1])
-                    let curStr = idx == 0 ? String(target[r1]) : String(target[r2])
-                    if let val = Money.parse(numStr), val > 0 {
-                        return (val, normaliseCurrency(curStr))
-                    }
-                }
+            let explicit = explicitCurrencyAmounts(in: target)
+            if let localMatch = explicit.first(where: { $0.1 == localCurrency }) {
+                return (localMatch.0, localMatch.1)
             }
-
-            // 2. General currency + number (e.g. "BHD3.000", "BHD 3.000") or number + currency ("3.000 BHD", "3.000 د.ب")
-            let generalPatterns = [
-                "(?i)(?:^|\\s|:|\\()(\(allCurrencyPattern))\\s*\\.?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)",
-                "(?i)\\b([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*(\(allCurrencyPattern))(?:\\b|\\s|$|\\.|،|,)"
-            ]
-            for (idx, pattern) in generalPatterns.enumerated() {
-                if let regex = try? NSRegularExpression(pattern: pattern),
-                   let match = regex.firstMatch(in: target, range: NSRange(target.startIndex..., in: target)),
-                   let r1 = Range(match.range(at: 1), in: target),
-                   let r2 = Range(match.range(at: 2), in: target) {
-                    let numStr = idx == 0 ? String(target[r2]) : String(target[r1])
-                    let curStr = idx == 0 ? String(target[r1]) : String(target[r2])
-                    if let val = Money.parse(numStr), val > 0 {
-                        return (val, normaliseCurrency(curStr))
-                    }
-                }
+            if let firstMatch = explicit.first {
+                return (firstMatch.0, firstMatch.1)
             }
         }
 
@@ -2686,7 +2847,10 @@ enum SMSParser {
     }
 
     static func normaliseCurrency(_ rawCode: String) -> String {
-        let cleaned = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let cleaned = rawCode
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .uppercased()
         switch cleaned {
         case "BD", "BHD", "د.ب", "د.ب.", "دينار بحريني": return "BHD"
         case "SR", "SAR", "ر.س", "ر.س.", "ريال سعودي", "ريال": return "SAR"
@@ -2694,7 +2858,17 @@ enum SMSParser {
         case "KD", "KWD", "د.ك", "د.ك.", "دينار كويتي": return "KWD"
         case "QR", "QAR", "ر.ق", "ر.ق.", "ريال قطري": return "QAR"
         case "RO", "OMR", "ر.ع", "ر.ع.", "ريال عماني": return "OMR"
-        case "USD", "دولار": return "USD"
+        case "USD", "$", "US$", "دولار", "دولار أمريكي", "دولار امريكي": return "USD"
+        case "EUR", "€", "يورو": return "EUR"
+        case "GBP", "£", "جنيه إسترليني", "جنيه استرليني": return "GBP"
+        case "EGP", "جنيه مصري": return "EGP"
+        case "INR", "₹": return "INR"
+        case "JPY", "¥": return "JPY"
+        case "CA$": return "CAD"
+        case "AU$": return "AUD"
+        case "NZ$": return "NZD"
+        case "HK$": return "HKD"
+        case "S$": return "SGD"
         default: return cleaned
         }
     }

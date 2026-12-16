@@ -733,4 +733,135 @@ struct InsightsProjectionTests {
         #expect(scoped.accounts.contains(where: { $0.id == card.id }))
         #expect(scoped.accounts.contains(where: { $0.id == bank.id }))
     }
+
+    @Test func timeMachineAnchorsActualSmoothlySupportsWhatIfExclusionAndSmoothsOutliers() {
+        let cal = Calendar(identifier: .gregorian)
+        let prevCycle = UserDefaults.standard.integer(forKey: Keys.cycleStartDay)
+        defer { UserDefaults.standard.set(prevCycle, forKey: Keys.cycleStartDay) }
+        UserDefaults.standard.set(25, forKey: Keys.cycleStartDay)
+
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 12))!
+        let bank = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 600.0)
+        let card = Account(name: "Visa", kind: .creditCard, institution: "BisB", balance: 100.0)
+        // Unscheduled loan with past payment on the 18th -> infers Dec 18 inside Dec 14..Dec 24 window
+        let loan = Account(name: "Auto Loan", kind: .loan, institution: "BisB", balance: 1000.0)
+        loan.loanMonthlyInstallment = 80.0
+        loan.lastLoanInstallmentPaidAt = cal.date(from: DateComponents(year: 2026, month: 11, day: 18))!
+
+        let bill = Bill(name: "Fiber", amount: 20.0, category: .bills, nextDueDate: cal.date(from: DateComponents(year: 2026, month: 12, day: 19))!, frequency: .monthly, isSubscription: false)
+        let essBudget = Budget(name: "Groceries", categories: [.groceries], limit: 150.0)
+
+        var history: [MoneyTransaction] = [
+            MoneyTransaction(amount: 50.0, isIncome: false, merchant: "Lulu", category: .groceries, date: cal.date(from: DateComponents(year: 2026, month: 12, day: 2))!, source: .sms, accountID: bank.id)
+        ]
+        // 20 normal days (~5 BHD) + 1 extreme 500 BHD outlier spike
+        for dayBack in 1...20 {
+            guard let d = cal.date(byAdding: .day, value: -dayBack, to: now) else { continue }
+            let amt = (dayBack == 10) ? 500.0 : 5.0
+            history.append(MoneyTransaction(amount: amt, isIncome: false, merchant: "Spend \(dayBack)", category: .dining, date: d, source: .sms, accountID: bank.id))
+        }
+
+        let finance = Finance(
+            transactions: history,
+            accounts: [bank, card, loan],
+            budgets: [essBudget],
+            goals: [],
+            bills: [bill],
+            now: now,
+            sharedExpenseOverlay: .empty
+        )
+
+        let baseline = FinancialProjectionEngine.project(finance: finance, period: .oneMonth, currency: "BHD")
+        // 1. Actual curve last point matches startingBalance (500 = 600 bank - 100 card) cleanly with zero vertical jump
+        if let lastActual = baseline.actualPoints.last {
+            #expect(abs(lastActual.balance - baseline.startingBalance) < 0.001)
+        }
+        // 2. Loan date inferred on Dec 18 (not horizonEnd Dec 24)
+        let loanEvent = baseline.events.first(where: { $0.kind == .loanInstallment })
+        #expect(loanEvent != nil)
+        if let loanDate = loanEvent?.date {
+            #expect(cal.component(.day, from: loanDate) == 18)
+        }
+        // 3. Outlier spike smoothed and remaining essential budget tracked (150 - 50 = 100)
+        #expect(baseline.expectedVariableInWindow < 200.0)
+        #expect(abs(baseline.remainingEssentialBudgets - 100.0) < 0.01)
+        #expect(abs(baseline.projectedEndAfterBudgets - (baseline.projectedEndBalance - 100.0)) < 0.01)
+
+        // 4. What-If exclusion removes bill from cashflow while keeping it in allEvents
+        let billEventID = try #require(baseline.events.first(where: { $0.kind == .upcomingBill })?.id)
+        let whatIf = FinancialProjectionEngine.project(
+            finance: finance,
+            period: .oneMonth,
+            currency: "BHD",
+            excludedEventIDs: [billEventID]
+        )
+        #expect(abs((whatIf.projectedEndBalance - baseline.projectedEndBalance) - 20.0) < 0.01)
+        #expect(!whatIf.events.contains(where: { $0.id == billEventID }))
+        #expect(whatIf.allEvents.contains(where: { $0.id == billEventID }))
+    }
+
+    @Test func wishlistExtractsAmazonAliExpressShareLinksPricesAndSlugs() throws {
+        // 1. Share-sheet text from Amazon / AliExpress extracts embedded URL cleanly + title hint
+        let amazonShare = "Logitech MX Master 3S Wireless Mouse https://www.amazon.com/Logitech-Master-Wireless-Mouse/dp/B09HM94VDS?ref=dlx"
+        let amzURL = try #require(InsightsAIService.extractProductURL(from: amazonShare))
+        #expect(amzURL.host == "www.amazon.com")
+        #expect(InsightsAIService.extractAmazonASIN(from: amzURL) == "B09HM94VDS")
+        #expect(InsightsAIService.shareTextHintTitle(from: amazonShare, extractedURL: amzURL) == "Logitech MX Master 3S Wireless Mouse")
+        #expect(InsightsAIService.extractTitleFromURLSlug(amzURL) == "Logitech Master Wireless Mouse")
+
+        let aliShare = "BD 4.50 35%OFF | Portable Espresso Maker https://a.aliexpress.com/_oABC123"
+        let aliURL = try #require(InsightsAIService.extractProductURL(from: aliShare))
+        #expect(aliURL.host == "a.aliexpress.com")
+        #expect(InsightsAIService.shareTextHintTitle(from: aliShare, extractedURL: aliURL) == "Portable Espresso Maker")
+
+        // 2. Amazon corePrice / priceToPay scoped extraction (ignores earlier unrelated symbol spans)
+        let amazonHTML = """
+        <html><body>
+        <span class="a-price-symbol">€</span><span class="a-price-whole">999</span>
+        <div id="corePriceDisplay_desktop_feature_div">
+          <span class="a-price aok-align-center reinventPricePriceToPayMargin priceToPay">
+            <span class="a-offscreen">AED 149.50</span>
+            <span aria-hidden="true"><span class="a-price-symbol">AED</span><span class="a-price-whole">149<span class="a-price-decimal">.</span></span><span class="a-price-fraction">50</span></span>
+          </span>
+        </div>
+        </body></html>
+        """
+        let amzExtracted = try #require(InsightsAIService.extractPriceAndCurrencyFromHTML(in: amazonHTML, sourceURL: URL(string: "https://www.amazon.ae/dp/B09HM94VDS")))
+        #expect(abs(amzExtracted.price - 149.50) < 0.001)
+        #expect(amzExtracted.currencyCode == "AED")
+
+        // 3. AliExpress embedded runParams activity JSON extraction
+        let aliHTML = """
+        <html><head>
+        <meta property="og:title" content="US $18.99 20% OFF|Portable SSD Enclosure - AliExpress">
+        </head><body><script>
+        window.runParams = {
+          data: {
+            "priceComponent": {
+              "minActivityAmount": {"currency": "USD", "value": 18.99},
+              "formatedActivityPrice": "US $18.99"
+            },
+            "tradeCurrencyCode": "USD"
+          }
+        };
+        </script></body></html>
+        """
+        let aliExtracted = try #require(InsightsAIService.extractPriceAndCurrencyFromHTML(in: aliHTML, sourceURL: URL(string: "https://www.aliexpress.com/item/1005006.html")))
+        #expect(abs(aliExtracted.price - 18.99) < 0.001)
+        #expect(aliExtracted.currencyCode == "USD")
+        #expect(InsightsAIService.cleanProductTitle("US $18.99 20% OFF|Portable SSD Enclosure - AliExpress", sourceURL: aliURL) == "Portable SSD Enclosure")
+
+        // 4. Anti-bot CAPTCHA detection + European formatted prices + BD compact formatting
+        let captchaHTML = "<html><title>Robot Check</title><body>Sorry, we just need to make sure you're not a robot. Type the characters you see in this image.</body></html>"
+        #expect(InsightsAIService.isBlockedChallengeHTML(captchaHTML, title: "Robot Check") == true)
+        #expect(InsightsAIService.isGenericOrBlockedTitle("Amazon.com") == true)
+
+        let euroParsed = try #require(InsightsAIService.parseFormattedPrice("€49,99"))
+        #expect(abs(euroParsed.price - 49.99) < 0.001)
+        #expect(euroParsed.currencyCode == "EUR")
+
+        let bdParsed = try #require(InsightsAIService.parseFormattedPrice("BD12.500"))
+        #expect(abs(bdParsed.price - 12.500) < 0.001)
+        #expect(bdParsed.currencyCode == "BHD")
+    }
 }

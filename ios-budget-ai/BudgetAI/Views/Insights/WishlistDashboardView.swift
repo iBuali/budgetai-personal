@@ -271,16 +271,7 @@ struct WishlistDashboardView: View {
 
 private func normalizedWishlistURL(_ raw: String?) -> URL? {
     guard let raw else { return nil }
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return nil }
-    let lower = trimmed.lowercased()
-    if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-        return URL(string: trimmed)
-    }
-    if lower.hasPrefix("www.") {
-        return URL(string: "https://" + trimmed)
-    }
-    return nil
+    return InsightsAIService.extractProductURL(from: raw)
 }
 
 private func looksLikeWishlistURL(_ raw: String) -> Bool {
@@ -308,6 +299,7 @@ struct WishlistItemEditorSheet: View {
     @State private var detectNote: String? = nil
     @State private var lastAutoDetectedInput = ""
     @State private var didAppearSetup = false
+    @State private var detectTask: Task<Void, Never>? = nil
 
     private var canSave: Bool {
         !nameOrLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (Money.parse(priceText) ?? 0) > 0
@@ -320,11 +312,13 @@ struct WishlistItemEditorSheet: View {
                     TextField("Product name or paste link", text: $nameOrLink)
                         .onChange(of: nameOrLink) { _, newValue in
                             let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if looksLikeWishlistURL(clean) {
-                                productURL = normalizedWishlistURL(clean)?.absoluteString ?? clean
-                                if didAppearSetup && clean != lastAutoDetectedInput {
-                                    lastAutoDetectedInput = clean
-                                    Task { await runDetection(explicitInput: clean) }
+                            if let detectedURL = normalizedWishlistURL(clean) {
+                                let abs = detectedURL.absoluteString
+                                if productURL != abs {
+                                    productURL = abs
+                                }
+                                if didAppearSetup && abs != lastAutoDetectedInput {
+                                    scheduleDetection(for: clean, trackingKey: abs)
                                 }
                             }
                         }
@@ -334,13 +328,18 @@ struct WishlistItemEditorSheet: View {
                         .autocorrectionDisabled()
                         .onChange(of: productURL) { _, newValue in
                             let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if didAppearSetup && looksLikeWishlistURL(clean) && clean != lastAutoDetectedInput {
-                                lastAutoDetectedInput = clean
-                                Task { await runDetection(explicitInput: clean) }
+                            if let detectedURL = normalizedWishlistURL(clean) {
+                                let abs = detectedURL.absoluteString
+                                if abs != clean {
+                                    productURL = abs
+                                }
+                                if didAppearSetup && abs != lastAutoDetectedInput {
+                                    scheduleDetection(for: clean, trackingKey: abs)
+                                }
                             }
                         }
                     Button {
-                        Task { await runDetection() }
+                        scheduleDetection(for: nil)
                     } label: {
                         HStack(spacing: 8) {
                             if detecting {
@@ -444,6 +443,16 @@ struct WishlistItemEditorSheet: View {
         }
     }
 
+    private func scheduleDetection(for explicitInput: String?, trackingKey: String? = nil) {
+        if let trackingKey {
+            lastAutoDetectedInput = trackingKey
+        }
+        detectTask?.cancel()
+        detectTask = Task {
+            await runDetection(explicitInput: explicitInput)
+        }
+    }
+
     private func runDetection(explicitInput: String? = nil) async {
         let trimmedURL = productURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = nameOrLink.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -456,6 +465,7 @@ struct WishlistItemEditorSheet: View {
         }
         detecting = true
         let info = await InsightsAIService.detectProductMetadata(queryOrURL: input, currency: currency)
+        if Task.isCancelled { return }
         detecting = false
         guard let info else {
             detectNote = "Could not detect price automatically — please enter it manually."
@@ -475,12 +485,21 @@ struct WishlistItemEditorSheet: View {
     private func saveItem() {
         guard let price = Money.parse(priceText), price > 0 else { return }
         let target = Money.parse(targetPriceText).flatMap { $0 > 0 ? $0 : nil }
-        let cleanName = nameOrLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanNameRaw = nameOrLink.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanURLStr = productURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedURLObj = normalizedWishlistURL(cleanURLStr) ?? normalizedWishlistURL(cleanNameRaw)
+        let cleanName: String = {
+            if let inNameURL = normalizedWishlistURL(cleanNameRaw) {
+                return InsightsAIService.shareTextHintTitle(from: cleanNameRaw, extractedURL: inNameURL)
+                    ?? InsightsAIService.extractTitleFromURLSlug(inNameURL)
+                    ?? inNameURL.host?.replacingOccurrences(of: "www.", with: "")
+                    ?? cleanNameRaw
+            }
+            return cleanNameRaw
+        }()
         let finalURL: String? = {
-            if let u = normalizedWishlistURL(cleanURLStr) { return u.absoluteString }
+            if let resolvedURLObj { return resolvedURLObj.absoluteString }
             if !cleanURLStr.isEmpty { return cleanURLStr }
-            if let u = normalizedWishlistURL(cleanName) { return u.absoluteString }
             return nil
         }()
         if var item = existing {

@@ -203,6 +203,10 @@ struct FinancialProjectionResult {
     let actualPoints: [ProjectionTimelinePoint]
     let projectedPoints: [ProjectionTimelinePoint]
     let events: [FinancialProjectionEvent]
+    /// All candidate projection events including any temporarily paused by the user in What-If mode.
+    let allEvents: [FinancialProjectionEvent]
+    let remainingEssentialBudgets: Double
+    let projectedEndAfterBudgets: Double
     let hasSufficientData: Bool
     let assumptions: [String]
     let missingData: [String]
@@ -623,7 +627,8 @@ enum FinancialProjectionEngine {
         finance f: Finance,
         period: ForecastPeriod,
         currency: String = AppSettings.currency,
-        visaTransactions: [MoneyTransaction] = []
+        visaTransactions: [MoneyTransaction] = [],
+        excludedEventIDs: Set<String> = []
     ) -> FinancialProjectionResult {
         let cal = Calendar.current
         let now = f.now
@@ -712,9 +717,12 @@ enum FinancialProjectionEngine {
 
         // Build deterministic future events
         var events: [FinancialProjectionEvent] = []
+        var allCandidateEvents: [FinancialProjectionEvent] = []
         var cashflowByDay: [Date: Double] = [:]
 
         func addEvent(_ event: FinancialProjectionEvent, affectsBalance: Bool) {
+            allCandidateEvents.append(event)
+            guard !excludedEventIDs.contains(event.id) else { return }
             events.append(event)
             if affectsBalance && abs(event.signedImpact) > 0.0005 {
                 let d = cal.startOfDay(for: event.date)
@@ -813,6 +821,8 @@ enum FinancialProjectionEngine {
                 if hasUserSchedule {
                     let upcoming = acc.upcomingDueDates(count: 2, from: now, calendar: cal)
                     deductionDates = upcoming.first(where: { $0 >= today && $0 <= horizonEnd }).map { [$0] } ?? []
+                } else if let inferredDate = inferredLoanDueDate(for: acc, transactions: f.approvedTransactions, today: today, horizonEnd: horizonEnd, calendar: cal) {
+                    deductionDates = [inferredDate]
                 } else {
                     let explicitDue = cal.startOfDay(for: acc.paymentDueDate)
                     deductionDates = (explicitDue >= today && explicitDue <= horizonEnd) ? [explicitDue] : [horizonEnd]
@@ -992,11 +1002,13 @@ enum FinancialProjectionEngine {
         let expectedMonthlyExpenses = baseMonthlyExpenses + (seasonalTotalInHorizon / horizonMonths)
 
         events.sort { $0.date < $1.date }
+        allCandidateEvents.sort { $0.date < $1.date }
 
-        // Build Actual Past Timeline (current cycle from Finance balanceSeries)
+        // Build Actual Past Timeline (current cycle anchored smoothly to Time Machine startingBalance)
         let rawActual = f.balanceSeries().actual
+        let anchorOffset = rawActual.last.map { startingBalance - $0.value } ?? 0
         let actualPoints: [ProjectionTimelinePoint] = rawActual.map {
-            ProjectionTimelinePoint(date: $0.date, balance: $0.value, isActual: true)
+            ProjectionTimelinePoint(date: $0.date, balance: $0.value + anchorOffset, isActual: true)
         }
 
         // Build Projected Timeline (day-by-day simulation from today until horizonEnd)
@@ -1103,7 +1115,10 @@ enum FinancialProjectionEngine {
             assumptions.append("Expected monthly salary income of \(Money.format(expectedMonthlyIncome, currency)) based on your recent history.")
         }
         if varProfile.hasVariableBand && period == .oneMonth {
-            assumptions.append("Shaded band models 25th–75th percentile daily variable spending (weekday vs. weekend) from your last \(Int(round(historySpanDays))) days.")
+            let outlierNote = varProfile.smoothedOutliersCount > 0
+                ? " Extreme one-off daily spikes (\(varProfile.smoothedOutliersCount)) were smoothed."
+                : ""
+            assumptions.append("Shaded band models 25th–75th percentile daily variable spending (weekday vs. weekend) from your last \(Int(round(historySpanDays))) days.\(outlierNote)")
         } else if nonBillSpending <= 0 {
             missingData.append("Limited spending history — variable daily spending band could not be estimated yet.")
         } else if period != .oneMonth {
@@ -1153,6 +1168,12 @@ enum FinancialProjectionEngine {
             currency: currency
         )
 
+        let remainingEssentialBudgets = max(0, f.essentialsRemaining)
+        let projectedEndAfterBudgets = runningBalance - remainingEssentialBudgets
+        if period == .oneMonth && remainingEssentialBudgets > 0.005 {
+            assumptions.append("Remaining essential category budgets (\(Money.format(remainingEssentialBudgets, currency))) are tracked separately from fixed obligations.")
+        }
+
         return FinancialProjectionResult(
             period: period,
             now: now,
@@ -1177,6 +1198,9 @@ enum FinancialProjectionEngine {
             actualPoints: actualPoints,
             projectedPoints: projectedPoints,
             events: events,
+            allEvents: allCandidateEvents,
+            remainingEssentialBudgets: remainingEssentialBudgets,
+            projectedEndAfterBudgets: projectedEndAfterBudgets,
             hasSufficientData: hasSufficientData,
             assumptions: assumptions,
             missingData: missingData,
@@ -1636,6 +1660,39 @@ enum FinancialProjectionEngine {
         return out
     }
 
+    private static func inferredLoanDueDate(
+        for loan: Account,
+        transactions: [MoneyTransaction],
+        today: Date,
+        horizonEnd: Date,
+        calendar cal: Calendar
+    ) -> Date? {
+        let matchingTx = transactions.first { tx in
+            !tx.isPending && (
+                tx.accountID == loan.id
+                    || tx.toAccountID == loan.id
+                    || (loan.loanMonthlyInstallment > 0
+                        && abs(tx.amount - loan.loanMonthlyInstallment) < 5.0
+                        && tx.merchant.localizedCaseInsensitiveContains(loan.name))
+            )
+        }
+        guard let anchor = matchingTx?.date ?? loan.lastLoanInstallmentPaidAt else { return nil }
+        let targetDay = min(28, max(1, cal.component(.day, from: anchor)))
+        let currentComps = cal.dateComponents([.year, .month], from: today)
+        for mOffset in 0...1 {
+            guard let baseMonth = cal.date(from: currentComps).flatMap({ cal.date(byAdding: .month, value: mOffset, to: $0) }) else {
+                continue
+            }
+            var comps = cal.dateComponents([.year, .month], from: baseMonth)
+            comps.day = targetDay
+            if let candidate = cal.date(from: comps).map({ cal.startOfDay(for: $0) }),
+               candidate >= today && candidate <= horizonEnd {
+                return candidate
+            }
+        }
+        return nil
+    }
+
     private struct VariableSpendingProfile {
         let weekdayMean: Double
         let weekendMean: Double
@@ -1643,6 +1700,7 @@ enum FinancialProjectionEngine {
         let highRatio: Double
         let volatilityCV: Double
         let hasVariableBand: Bool
+        let smoothedOutliersCount: Int
     }
 
     private static func isWeekend(_ date: Date, currency: String, calendar cal: Calendar) -> Bool {
@@ -1665,20 +1723,39 @@ enum FinancialProjectionEngine {
     ) -> VariableSpendingProfile {
         let combined = discretionaryTxs + visaTxs
         guard historySpanDays >= 14, !combined.isEmpty else {
-            return VariableSpendingProfile(weekdayMean: 0, weekendMean: 0, lowRatio: 0.75, highRatio: 1.25, volatilityCV: 0, hasVariableBand: false)
+            return VariableSpendingProfile(weekdayMean: 0, weekendMean: 0, lowRatio: 0.75, highRatio: 1.25, volatilityCV: 0, hasVariableBand: false, smoothedOutliersCount: 0)
         }
 
-        var spendByDay: [Date: Double] = [:]
-        var totalSpend = 0.0
+        var rawSpendByDay: [Date: Double] = [:]
         for tx in combined {
             let amt = overlay.effectiveSpendingAmount(for: tx)
             guard amt > 0 else { continue }
             let day = cal.startOfDay(for: tx.date)
-            spendByDay[day, default: 0] += amt
-            totalSpend += amt
+            rawSpendByDay[day, default: 0] += amt
         }
+
+        // Smooth isolated one-off daily spikes via Tukey upper fence so rare large purchases don't skew daily variable pace.
+        let activeSorted = rawSpendByDay.values.sorted()
+        var spendByDay = rawSpendByDay
+        var smoothedCount = 0
+        if activeSorted.count >= 6 {
+            let p25Idx = Double(activeSorted.count - 1) * 0.25
+            let p75Idx = Double(activeSorted.count - 1) * 0.75
+            let p25 = lerp(activeSorted[Int(floor(p25Idx))], activeSorted[Int(ceil(p25Idx))], p25Idx - floor(p25Idx))
+            let p75 = lerp(activeSorted[Int(floor(p75Idx))], activeSorted[Int(ceil(p75Idx))], p75Idx - floor(p75Idx))
+            let iqr = max(0, p75 - p25)
+            let upperCap = max(p75 * 2.5, p75 + 1.5 * iqr)
+            if upperCap > 0 {
+                for (day, amt) in rawSpendByDay where amt > upperCap {
+                    spendByDay[day] = upperCap
+                    smoothedCount += 1
+                }
+            }
+        }
+
+        let totalSpend = spendByDay.values.reduce(0, +)
         guard totalSpend > 0 else {
-            return VariableSpendingProfile(weekdayMean: 0, weekendMean: 0, lowRatio: 0.75, highRatio: 1.25, volatilityCV: 0, hasVariableBand: false)
+            return VariableSpendingProfile(weekdayMean: 0, weekendMean: 0, lowRatio: 0.75, highRatio: 1.25, volatilityCV: 0, hasVariableBand: false, smoothedOutliersCount: 0)
         }
 
         let span = max(14, min(90, Int(round(historySpanDays))))
@@ -1746,7 +1823,8 @@ enum FinancialProjectionEngine {
             lowRatio: lowRatio,
             highRatio: highRatio,
             volatilityCV: volatilityCV,
-            hasVariableBand: true
+            hasVariableBand: true,
+            smoothedOutliersCount: smoothedCount
         )
     }
 

@@ -12,41 +12,132 @@ struct DetectedProductInfo: Hashable {
 /// outputs and real product metadata. Never invents financial figures or mutates user records.
 enum InsightsAIService {
 
-    // MARK: - Product Metadata Detection (URL OpenGraph/JSON-LD + Optional Gemini)
+    // MARK: - Product Metadata Detection (URL OpenGraph/JSON-LD/Retail + Optional Gemini)
+
+    private struct WebProductSnapshot {
+        let finalURL: URL
+        let html: String
+        let title: String?
+        let imageURL: String?
+        let price: Double?
+        let currencyCode: String?
+        let pageSnippet: String
+        let isBotBlocked: Bool
+        let slugFallbackTitle: String?
+    }
+
+    private static let webSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        cfg.httpShouldSetCookies = true
+        cfg.httpCookieAcceptPolicy = .always
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 15
+        return URLSession(configuration: cfg)
+    }()
+
+    static func extractProductURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://"),
+           !trimmed.contains(where: \.isWhitespace),
+           let direct = URL(string: trimmed) {
+            return direct
+        }
+        if lower.hasPrefix("www."),
+           !trimmed.contains(where: \.isWhitespace),
+           let direct = URL(string: "https://" + trimmed) {
+            return direct
+        }
+
+        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+            let matches = detector.matches(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed))
+            for match in matches {
+                if let url = match.url,
+                   let scheme = url.scheme?.lowercased(),
+                   (scheme == "http" || scheme == "https"),
+                   let host = url.host, host.contains(".") {
+                    return url
+                }
+            }
+        }
+
+        if let regex = try? NSRegularExpression(pattern: #"(?i)\b((?:https?://|www\.)[^\s<>"{}|\\^`\[\]]+|(?:[a-z0-9-]+\.)*(?:amazon\.[a-z.]{2,6}|amzn\.(?:to|eu)|a\.co|aliexpress\.[a-z.]{2,6}|noon\.com|shein\.com|temu\.com|ebay\.[a-z.]{2,6}|apple\.com|ikea\.com)/[^\s<>"{}|\\^`\[\]]*)"#),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let r = Range(m.range(at: 1), in: trimmed) {
+            var candidate = String(trimmed[r]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?)']\""))
+            if !candidate.lowercased().hasPrefix("http://") && !candidate.lowercased().hasPrefix("https://") {
+                candidate = "https://" + candidate
+            }
+            return URL(string: candidate)
+        }
+        return nil
+    }
+
+    static func shareTextHintTitle(from raw: String, extractedURL: URL?) -> String? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if let extractedURL {
+            let abs = extractedURL.absoluteString
+            text = text.replacingOccurrences(of: abs, with: "")
+            if let host = extractedURL.host {
+                let noScheme = abs.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
+                text = text.replacingOccurrences(of: noScheme, with: "")
+                if noScheme.hasPrefix("www.") {
+                    text = text.replacingOccurrences(of: String(noScheme.dropFirst(4)), with: "")
+                }
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(host) == .orderedSame {
+                    return nil
+                }
+            }
+        }
+        text = text.replacingOccurrences(of: #"(?i)^(?:check this out(?:\s+on\s+\w+)?[:!]?\s*|just found this amazing item on aliexpress[:!]?\s*)"#, with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"(?i)^(?:[A-Z]{2,3}|BD|US\s*\$|\$|€|£)\s*[0-9.,]+\s*(?:[0-9]{1,2}%\s*OFF\s*\|\s*)?"#, with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "-|:")))
+        guard text.count >= 3, !text.lowercased().hasPrefix("http") else { return nil }
+        return String(text.prefix(120))
+    }
 
     static func detectProductMetadata(queryOrURL: String, currency: String) async -> DetectedProductInfo? {
         let trimmed = queryOrURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+
+        let extractedURL = extractProductURL(from: trimmed)
+        let hintTitle = shareTextHintTitle(from: trimmed, extractedURL: extractedURL)
 
         var fetchedTitle: String? = nil
         var fetchedImage: String? = nil
         var fetchedPrice: Double? = nil
         var fetchedCurrency: String? = nil
         var pageSnippet = ""
+        var isBotBlocked = false
         var sourceNote = "Manual entry"
 
-        // 1. If input looks like a URL, fetch real OpenGraph / JSON-LD / HTML metadata safely
-        if let url = normalizedURL(from: trimmed) {
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 10
-            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-            request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-            request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-
-            if let (data, response) = try? await URLSession.shared.data(for: request),
-               let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode),
-               let html = String(data: data.prefix(600_000), encoding: .utf8) ?? String(data: data.prefix(600_000), encoding: .isoLatin1) {
-                fetchedTitle = extractMetaContent(in: html, keys: ["og:title", "twitter:title"]) ?? extractHTMLTitle(in: html)
-                fetchedImage = extractMetaContent(in: html, keys: ["og:image", "twitter:image"])
-                if let img = fetchedImage, img.hasPrefix("//") {
-                    fetchedImage = "https:" + img
+        // 1. If input contains a URL, fetch HTML/OpenGraph/JSON-LD/Amazon/AliExpress metadata cleanly
+        if let url = extractedURL {
+            if let snap = await fetchWebProductSnapshot(for: url) {
+                fetchedTitle = snap.title ?? hintTitle ?? snap.slugFallbackTitle
+                fetchedImage = snap.imageURL
+                fetchedCurrency = snap.currencyCode
+                isBotBlocked = snap.isBotBlocked
+                if let rawPrice = snap.price, rawPrice > 0 {
+                    fetchedPrice = convertPriceToTargetCurrency(rawPrice, from: snap.currencyCode, to: currency)
                 }
-                if let extracted = extractPriceAndCurrencyFromHTML(in: html) {
-                    fetchedCurrency = extracted.currencyCode
-                    fetchedPrice = convertPriceToTargetCurrency(extracted.price, from: extracted.currencyCode, to: currency)
+                pageSnippet = snap.pageSnippet
+                if fetchedPrice != nil {
+                    sourceNote = "Actual price detected from link"
+                } else if snap.isBotBlocked {
+                    let hostLabel = snap.finalURL.host?.replacingOccurrences(of: "www.", with: "") ?? "website"
+                    sourceNote = "\(hostLabel) blocked automated price lookup — link saved"
+                } else {
+                    sourceNote = "Detected from product link"
                 }
-                pageSnippet = stripHTMLTags(in: html).prefix(2400).description
-                sourceNote = fetchedPrice != nil ? "Actual price detected from link" : "Detected from product link"
+            } else {
+                fetchedTitle = hintTitle ?? extractTitleFromURLSlug(url)
+                sourceNote = "Could not reach product page — link saved"
             }
         }
 
@@ -76,38 +167,44 @@ enum InsightsAIService {
             Fetched page title: \(fetchedTitle ?? "none")
             Fetched page price: \(fetchedDesc)
             Fetched page image: \(fetchedImage ?? "none")
+            Fetched page bot-blocked: \(isBotBlocked ? "yes" : "no")
             Fetched page text excerpt:
             \(pageSnippet.isEmpty ? "none" : pageSnippet)
             RULES:
             - Never invent a fake price if no live selling price is present; return null for estimatedPrice if unknown.
             - If Fetched page price is provided, return it (in \(currency)) unless clearly invalid (e.g. shipping fee).
             - If Fetched page price is none but the page text shows a live price (in another currency or \(currency)), convert it accurately into \(currency) and return it in estimatedPrice.
-            - Return a short clean product title in cleanName.
+            - Return a short clean product title in cleanName (never return generic site names like Amazon, AliExpress, or Robot Check).
             - Keep fetched page image URL if present; otherwise return null for imageURL.
             """
             if let reply = try? await client.generate(system: nil, turns: [GeminiTurn(isUser: true, text: prompt)], schema: schema, temperature: 0.1),
                let obj = try? GeminiClient.decodeObject(reply) {
-                let aiName = (obj["cleanName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawAiName = (obj["cleanName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let aiName = rawAiName.flatMap { isGenericOrBlockedTitle($0) ? nil : $0 }
                 let aiPrice = (obj["estimatedPrice"] as? NSNumber)?.doubleValue
                 let aiCat = obj["category"] as? String
                 let aiImg = (obj["imageURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-                let resolvedName = (aiName?.isEmpty == false ? aiName : nil) ?? fetchedTitle
+                let resolvedName = aiName ?? fetchedTitle
                 let resolvedPrice = fetchedPrice ?? ((aiPrice ?? 0) > 0 ? aiPrice : nil)
                 let resolvedImage = fetchedImage ?? ((aiImg?.hasPrefix("http") == true) ? aiImg : nil)
+                let finalNote: String = {
+                    if fetchedPrice != nil { return "Actual price detected from product link" }
+                    if resolvedPrice != nil { return "Price detected from link & AI" }
+                    if isBotBlocked { return sourceNote }
+                    return "Name & category detected by AI"
+                }()
                 return DetectedProductInfo(
                     name: resolvedName,
                     price: resolvedPrice,
                     imageURL: resolvedImage,
                     categoryRaw: aiCat,
-                    sourceNote: fetchedPrice != nil
-                        ? "Actual price detected from product link"
-                        : (resolvedPrice != nil ? "Price detected from link & AI" : "Name & category detected by AI")
+                    sourceNote: finalNote
                 )
             }
         }
 
-        if fetchedTitle != nil || fetchedPrice != nil || fetchedImage != nil {
+        if fetchedTitle != nil || fetchedPrice != nil || fetchedImage != nil || extractedURL != nil {
             return DetectedProductInfo(
                 name: fetchedTitle,
                 price: fetchedPrice,
@@ -229,22 +326,13 @@ enum InsightsAIService {
 
         if let urlStr = item.productURL?.trimmingCharacters(in: .whitespacesAndNewlines),
            !urlStr.isEmpty,
-           let url = normalizedURL(from: urlStr) {
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 10
-            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-            request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-            request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-
-            if let (data, response) = try? await URLSession.shared.data(for: request),
-               let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode),
-               let html = String(data: data.prefix(600_000), encoding: .utf8) ?? String(data: data.prefix(600_000), encoding: .isoLatin1) {
-                fetchedTitle = extractMetaContent(in: html, keys: ["og:title", "twitter:title"]) ?? extractHTMLTitle(in: html)
-                if let extracted = extractPriceAndCurrencyFromHTML(in: html) {
-                    fetchedPrice = convertPriceToTargetCurrency(extracted.price, from: extracted.currencyCode, to: currency)
-                }
-                pageSnippet = stripHTMLTags(in: html).prefix(2400).description
+           let url = extractProductURL(from: urlStr),
+           let snap = await fetchWebProductSnapshot(for: url) {
+            fetchedTitle = snap.title
+            if let rawPrice = snap.price, rawPrice > 0 {
+                fetchedPrice = convertPriceToTargetCurrency(rawPrice, from: snap.currencyCode, to: currency)
             }
+            pageSnippet = snap.pageSnippet
         }
 
         if let fetchedPrice, fetchedPrice > 0 {
@@ -291,7 +379,186 @@ enum InsightsAIService {
         return nil
     }
 
-    // MARK: - Private HTML Parsing Helpers
+    // MARK: - Private Web Fetch & HTML Parsing Helpers
+
+    private static func fetchWebProductSnapshot(for initialURL: URL) async -> WebProductSnapshot? {
+        let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1"
+        let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+
+        guard var snap = await performSingleFetch(url: initialURL, userAgent: mobileUA) else {
+            return nil
+        }
+
+        let host = snap.finalURL.host?.lowercased() ?? ""
+        let isAmazon = host.contains("amazon.") || host.contains("amzn.") || host == "a.co"
+        if snap.price == nil || snap.isBotBlocked {
+            if isAmazon, let asin = extractAmazonASIN(from: snap.finalURL) {
+                var comps = URLComponents()
+                comps.scheme = "https"
+                comps.host = host.contains("amazon.") ? snap.finalURL.host : "www.amazon.com"
+                comps.path = "/dp/\(asin)"
+                if let canonicalURL = comps.url,
+                   let retry = await performSingleFetch(url: canonicalURL, userAgent: desktopUA),
+                   (retry.price != nil || (!retry.isBotBlocked && snap.isBotBlocked)) {
+                    snap = retry
+                }
+            } else if snap.price == nil && !snap.isBotBlocked {
+                // Retry once with desktop UA in case site serves JS-only mobile shell vs SSR desktop JSON-LD/meta
+                if let desktopRetry = await performSingleFetch(url: snap.finalURL, userAgent: desktopUA),
+                   desktopRetry.price != nil || (desktopRetry.title != nil && snap.title == nil) {
+                    snap = desktopRetry
+                }
+            }
+        }
+        return snap
+    }
+
+    private static func performSingleFetch(url: URL, userAgent: String) async -> WebProductSnapshot? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        request.setValue("1", forHTTPHeaderField: "Upgrade-Insecure-Requests")
+        request.setValue("document", forHTTPHeaderField: "Sec-Fetch-Dest")
+        request.setValue("navigate", forHTTPHeaderField: "Sec-Fetch-Mode")
+        request.setValue("none", forHTTPHeaderField: "Sec-Fetch-Site")
+
+        guard let (data, response) = try? await webSession.data(for: request),
+              let http = response as? HTTPURLResponse else {
+            return nil
+        }
+
+        let finalURL = response.url ?? url
+        let cappedData = data.prefix(3_000_000)
+        let html = String(data: cappedData, encoding: .utf8) ?? String(decoding: cappedData, as: UTF8.self)
+        guard !html.isEmpty else { return nil }
+
+        let rawTitle = extractMetaContent(in: html, keys: ["og:title", "twitter:title"])
+            ?? extractAliExpressTitle(in: html)
+            ?? extractHTMLTitle(in: html)
+        let cleanTitle = cleanProductTitle(rawTitle, sourceURL: finalURL)
+        let blocked = !(200..<400).contains(http.statusCode) || isBlockedChallengeHTML(html, title: rawTitle)
+
+        var imageURL = extractMetaContent(in: html, keys: ["og:image", "twitter:image"])
+            ?? extractAliExpressImage(in: html)
+            ?? extractAmazonImage(in: html)
+        if let img = imageURL, img.hasPrefix("//") {
+            imageURL = "https:" + img
+        }
+
+        let extracted = blocked ? nil : extractPriceAndCurrencyFromHTML(in: html, sourceURL: finalURL)
+        let snippet = blocked ? "" : String(stripHTMLTags(in: html).prefix(2800))
+
+        return WebProductSnapshot(
+            finalURL: finalURL,
+            html: html,
+            title: cleanTitle,
+            imageURL: imageURL,
+            price: extracted?.price,
+            currencyCode: extracted?.currencyCode,
+            pageSnippet: snippet,
+            isBotBlocked: blocked,
+            slugFallbackTitle: extractTitleFromURLSlug(finalURL)
+        )
+    }
+
+    static func extractAmazonASIN(from url: URL) -> String? {
+        let path = url.path
+        let patterns = [
+            #"(?i)/(?:dp|gp/product|gp/aw/d|product)/([A-Z0-9]{10})(?:/|\?|$)"#,
+            #"(?i)\b([B][0-9A-Z]{9})\b"#
+        ]
+        for pat in patterns {
+            if let hit = extractFirstRegexGroup(in: path, pattern: pat) {
+                return hit.uppercased()
+            }
+        }
+        return nil
+    }
+
+    static func extractTitleFromURLSlug(_ url: URL) -> String? {
+        let segments = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        guard let best = segments.first(where: { seg in
+            let low = seg.lowercased()
+            if ["dp", "gp", "product", "item", "p", "en", "ar", "bahrain-en", "uae-en", "saudi-en", "products", "collections"].contains(low) {
+                return false
+            }
+            if seg.range(of: #"^[A-Z0-9]{8,12}$"#, options: .regularExpression) != nil { return false }
+            if seg.range(of: #"^[0-9]+(?:\.html)?$"#, options: .regularExpression) != nil { return false }
+            return seg.contains("-") || seg.contains("_")
+        }) else {
+            return nil
+        }
+        var cleaned = best.replacingOccurrences(of: ".html", with: "")
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count >= 4 else { return nil }
+        cleaned = cleaned.split(separator: " ").map { w in
+            let s = String(w)
+            return s.count <= 3 && s.allSatisfy({ $0.isUppercase || $0.isNumber }) ? s : s.capitalized
+        }.joined(separator: " ")
+        return String(cleaned.prefix(90))
+    }
+
+    static func isBlockedChallengeHTML(_ html: String, title: String?) -> Bool {
+        let lowHTML = html.prefix(120_000).lowercased()
+        let lowTitle = (title ?? "").lowercased()
+        if lowTitle.contains("robot check") || lowTitle.contains("just a moment") || lowTitle.contains("access denied") || lowTitle.contains("attention required") {
+            return true
+        }
+        let signatures = [
+            "validatecaptcha", "opfcaptcha", "api-services-support@amazon",
+            "sorry, we just need to make sure you're not a robot",
+            "type the characters you see in this image",
+            "__cf_chl_", "cf-browser-verification",
+            "_____tmd_____", "x5secdata", "captcha-delivery", "px-captcha"
+        ]
+        if signatures.contains(where: { lowHTML.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
+    static func isGenericOrBlockedTitle(_ raw: String) -> Bool {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if low.isEmpty { return true }
+        let generic: Set<String> = [
+            "amazon", "amazon.com", "amazon.ae", "amazon.sa", "amazon.co.uk",
+            "aliexpress", "aliexpress.com", "noon", "noon.com", "shein", "temu", "ebay",
+            "robot check", "just a moment...", "just a moment", "access denied", "attention required!",
+            "sorry! something went wrong!"
+        ]
+        return generic.contains(low) || low.contains("robot check") || low.contains("captcha")
+    }
+
+    static func cleanProductTitle(_ raw: String?, sourceURL: URL?) -> String? {
+        guard var title = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
+            return nil
+        }
+        // Strip retail boilerplate prefixes/suffixes (Amazon / AliExpress)
+        title = title.replacingOccurrences(of: #"(?i)^Amazon\.[a-z.]+\s*:\s*"#, with: "", options: .regularExpression)
+        title = title.replacingOccurrences(of: #"(?i)\s*[-|:]\s*(?:Amazon\.[a-z.]+|AliExpress(?:\s+\d+)?|noon|SHEIN|Temu)\s*$"#, with: "", options: .regularExpression)
+        title = title.replacingOccurrences(of: #"(?i)^(?:US\s*\$|\$|€|£|BD|BHD|AED|SAR)\s*[0-9.,]+\s*(?:[0-9]{1,2}%\s*OFF\s*\|\s*)?"#, with: "", options: .regularExpression)
+        title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isGenericOrBlockedTitle(title) { return nil }
+        return String(title.prefix(120))
+    }
+
+    private static func extractAliExpressTitle(in html: String) -> String? {
+        extractFirstRegexGroup(in: html, pattern: #"(?s)"subject"\s*:\s*"([^"\\]{4,200})""#)
+    }
+
+    private static func extractAliExpressImage(in html: String) -> String? {
+        extractFirstRegexGroup(in: html, pattern: #"(?s)"imagePathList"\s*:\s*\[\s*"(https?:[^"\\]+|//[^"\\]+)""#)
+    }
+
+    private static func extractAmazonImage(in html: String) -> String? {
+        extractFirstRegexGroup(in: html, pattern: #"(?is)id=["']landingImage["'][^>]+src=["'](https?://[^"']+)["']"#)
+            ?? extractFirstRegexGroup(in: html, pattern: #"(?is)"hiRes"\s*:\s*"(https?://[^"]+)""#)
+    }
 
     private static func stripHTMLTags(in html: String) -> String {
         html.replacingOccurrences(of: "(?is)<script[^>]*>.*?</script>", with: " ", options: .regularExpression)
@@ -302,14 +569,7 @@ enum InsightsAIService {
     }
 
     private static func normalizedURL(from text: String) -> URL? {
-        let lower = text.lowercased()
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            return URL(string: text)
-        }
-        if lower.hasPrefix("www.") {
-            return URL(string: "https://" + text)
-        }
-        return nil
+        extractProductURL(from: text)
     }
 
     private static func extractMetaContent(in html: String, keys: [String]) -> String? {
@@ -341,12 +601,16 @@ enum InsightsAIService {
         return val.isEmpty ? nil : val
     }
 
-    static func extractPriceFromHTML(in html: String) -> Double? {
-        extractPriceAndCurrencyFromHTML(in: html)?.price
+    static func extractPriceFromHTML(in html: String, sourceURL: URL? = nil) -> Double? {
+        extractPriceAndCurrencyFromHTML(in: html, sourceURL: sourceURL)?.price
     }
 
-    static func extractPriceAndCurrencyFromHTML(in html: String) -> (price: Double, currencyCode: String?)? {
-        // 1. Structured JSON-LD Product / Offer blocks
+    static func extractPriceAndCurrencyFromHTML(in html: String, sourceURL: URL? = nil) -> (price: Double, currencyCode: String?)? {
+        let host = sourceURL?.host?.lowercased() ?? ""
+        let isAmazon = host.contains("amazon.") || host.contains("amzn.") || host == "a.co"
+        let isAliExpress = host.contains("aliexpress.")
+
+        // 1. Structured JSON-LD Product / Offer blocks (including @graph / hasVariant)
         if let ldPattern = try? NSRegularExpression(pattern: #"(?is)<script[^>]+type=["']application/ld\+json["'][^>]*>(.*?)</script>"#) {
             let matches = ldPattern.matches(in: html, range: NSRange(html.startIndex..., in: html))
             for m in matches {
@@ -360,73 +624,239 @@ enum InsightsAIService {
             }
         }
 
-        // 2. OpenGraph / product meta tags
         let metaCurrency = normalizeCurrencyCode(
             extractMetaContent(in: html, keys: ["product:price:currency", "og:price:currency"])
         )
-        for key in ["product:price:amount", "og:price:amount", "twitter:data1"] {
-            if let metaVal = extractMetaContent(in: html, keys: [key]) {
-                let numericOnly = metaVal.replacingOccurrences(of: #"[^0-9.,]"#, with: "", options: .regularExpression)
-                if let parsed = Money.parse(numericOnly), parsed > 0 {
-                    let cur = metaCurrency ?? normalizeCurrencyCode(metaVal)
-                    return (parsed, cur)
-                }
+
+        // 2. Amazon buybox & corePrice selectors (before generic OG/JSON scans)
+        if isAmazon || html.contains("corePrice") || html.contains("priceToPay") || html.contains("twister-plus-price-data-price") {
+            if let hit = extractAmazonPrice(in: html, fallbackCurrency: metaCurrency ?? amazonDefaultCurrency(forHost: host)) {
+                return hit
             }
         }
 
-        // 3. Microdata itemprop="price" & itemprop="priceCurrency"
+        // 3. AliExpress embedded runParams / SKU activity pricing
+        if isAliExpress || html.contains("minActivityAmount") || html.contains("formatedActivityPrice") || html.contains("runParams") {
+            if let hit = extractAliExpressPrice(in: html, fallbackCurrency: metaCurrency) {
+                return hit
+            }
+        }
+
+        // 4. OpenGraph / product meta tags
+        for key in ["product:price:amount", "product:sale_price:amount", "og:price:amount", "twitter:data1"] {
+            if let metaVal = extractMetaContent(in: html, keys: [key]),
+               let parsed = parseFormattedPrice(metaVal) {
+                return (parsed.price, parsed.currencyCode ?? metaCurrency)
+            }
+        }
+
+        // 5. Microdata itemprop="price" & itemprop="priceCurrency"
         let itemCurrency = normalizeCurrencyCode(
             extractFirstRegexGroup(in: html, pattern: #"(?is)itemprop=["']priceCurrency["'][^>]*(?:content=["']([^"']+)["']|>([^<]+)<)"#)
         )
         let itempropPatterns = [
-            #"(?is)itemprop=["']price["'][^>]*content=["']([0-9][0-9,]*(?:\.[0-9]{1,3})?)["']"#,
-            #"(?is)content=["']([0-9][0-9,]*(?:\.[0-9]{1,3})?)["'][^>]*itemprop=["']price["']"#,
-            #"(?is)itemprop=["']price["'][^>]*>\s*(?:BHD|BD|SAR|AED|KWD|QAR|OMR|USD|EUR|GBP|[$€£])?\s*([0-9][0-9,]*(?:\.[0-9]{1,3})?)"#
+            #"(?is)itemprop=["']price["'][^>]*content=["']([0-9][0-9.,]*)["']"#,
+            #"(?is)content=["']([0-9][0-9.,]*)["'][^>]*itemprop=["']price["']"#,
+            #"(?is)itemprop=["']price["'][^>]*>\s*([^<]{1,28})<"#
         ]
         for pat in itempropPatterns {
             if let raw = extractFirstRegexGroup(in: html, pattern: pat),
-               let parsed = Money.parse(raw), parsed > 0 {
-                return (parsed, itemCurrency ?? metaCurrency)
+               let parsed = parseFormattedPrice(raw) {
+                return (parsed.price, parsed.currencyCode ?? itemCurrency ?? metaCurrency)
             }
         }
 
-        // 4. Amazon / retail price selectors (priceAmount, a-offscreen / priceToPay, a-price-whole + a-price-fraction)
-        if let amazonWhole = extractFirstRegexGroup(in: html, pattern: #"(?is)class=["'][^"']*a-price-whole[^"']*["'][^>]*>\s*([0-9][0-9,]*)"#),
-           let wholeVal = Money.parse(amazonWhole.replacingOccurrences(of: ".", with: "")) {
-            let frac = extractFirstRegexGroup(in: html, pattern: #"(?is)class=["'][^"']*a-price-fraction[^"']*["'][^>]*>\s*([0-9]{1,3})"#)
-            let composed = frac.map { "\(Int(wholeVal)).\($0)" } ?? "\(Int(wholeVal))"
-            if let parsed = Money.parse(composed), parsed > 0 {
-                let amazonSymbol = extractFirstRegexGroup(in: html, pattern: #"(?is)class=["'][^"']*a-price-symbol[^"']*["'][^>]*>\s*([^<\s]+)"#)
-                return (parsed, normalizeCurrencyCode(amazonSymbol) ?? metaCurrency)
-            }
+        // 6. Common retail / Next.js / Noon / Shopify JSON & attribute selectors
+        if let retailHit = extractRetailJSONPrice(in: html, fallbackCurrency: metaCurrency) {
+            return retailHit
         }
 
-        let retailJsonPatterns = [
-            #"(?i)"priceAmount"\s*:\s*"?([0-9][0-9,]*(?:\.[0-9]{1,3})?)"?"#,
-            #"(?i)"final_price"\s*:\s*"?([0-9][0-9,]*(?:\.[0-9]{1,3})?)"?"#,
-            #"(?i)data-price-amount=["']([0-9][0-9,]*(?:\.[0-9]{1,3})?)["']"#
-        ]
-        for pat in retailJsonPatterns {
-            if let raw = extractFirstRegexGroup(in: html, pattern: pat),
-               let parsed = Money.parse(raw), parsed > 0 {
-                return (parsed, metaCurrency)
-            }
+        // 7. Fallback Amazon / AliExpress detection when host wasn't passed
+        if !isAmazon, let hit = extractAmazonPrice(in: html, fallbackCurrency: metaCurrency) {
+            return hit
         }
 
-        // 5. Fallback scan of JSON "price" fields (skip zero-value shipping prices)
+        // 8. Fallback scan of JSON "price" fields (skip zero-value shipping prices)
         if let regex = try? NSRegularExpression(pattern: #"(?i)"price"\s*:\s*"?([0-9][0-9,]*(?:\.[0-9]{1,3})?)"?"#) {
             for m in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
                 guard let r = Range(m.range(at: 1), in: html),
                       let parsed = Money.parse(String(html[r])), parsed > 0 else { continue }
+                let startLookback = html.index(r.lowerBound, offsetBy: -120, limitedBy: html.startIndex) ?? html.startIndex
+                let snippetBefore = String(html[startLookback..<r.lowerBound]).lowercased()
+                if snippetBefore.contains("shipping") || snippetBefore.contains("delivery") { continue }
                 let afterEnd = html.index(r.upperBound, offsetBy: 120, limitedBy: html.endIndex) ?? html.endIndex
                 let snippetAfter = String(html[r.upperBound..<afterEnd])
                 let inlineCur = normalizeCurrencyCode(
                     extractFirstRegexGroup(in: snippetAfter, pattern: #"(?i)"priceCurrency"\s*:\s*"([^"]+)""#)
+                        ?? extractFirstRegexGroup(in: snippetBefore, pattern: #"(?i)"priceCurrency"\s*:\s*"([^"]+)""#)
                 )
                 return (parsed, inlineCur ?? metaCurrency)
             }
         }
         return nil
+    }
+
+    private static func amazonDefaultCurrency(forHost host: String) -> String? {
+        if host.hasSuffix(".com") { return "USD" }
+        if host.hasSuffix(".ae") { return "AED" }
+        if host.hasSuffix(".sa") { return "SAR" }
+        if host.hasSuffix(".co.uk") { return "GBP" }
+        if host.hasSuffix(".de") || host.hasSuffix(".fr") || host.hasSuffix(".it") || host.hasSuffix(".es") { return "EUR" }
+        if host.hasSuffix(".ca") { return "CAD" }
+        if host.hasSuffix(".com.au") { return "AUD" }
+        if host.hasSuffix(".in") { return "INR" }
+        if host.hasSuffix(".co.jp") { return "JPY" }
+        return nil
+    }
+
+    private static func extractAmazonPrice(in html: String, fallbackCurrency: String?) -> (price: Double, currencyCode: String?)? {
+        // A. Direct hidden buybox inputs (very reliable on Amazon SSR pages)
+        if let hiddenPriceRaw = extractFirstRegexGroup(in: html, pattern: #"(?is)id=["']attach-base-product-price["'][^>]*value=["']([0-9][0-9.,]*)["']"#),
+           let parsed = parseFormattedPrice(hiddenPriceRaw) {
+            let hiddenCur = normalizeCurrencyCode(
+                extractFirstRegexGroup(in: html, pattern: #"(?is)id=["']attach-currency-code["'][^>]*value=["']([^"']+)["']"#)
+            )
+            return (parsed.price, hiddenCur ?? parsed.currencyCode ?? fallbackCurrency)
+        }
+
+        // B. Scoped buybox containers so we never pick unrelated sponsored carousel prices or mismatched symbols
+        let containerMarkers = [
+            "id=\"corePriceDisplay_desktop_feature_div\"",
+            "id=\"corePriceDisplay_mobile_feature_div\"",
+            "id=\"corePrice_feature_div\"",
+            "id=\"apex_desktop\"",
+            "id=\"apex_mobile\"",
+            "priceToPay"
+        ]
+        for marker in containerMarkers {
+            if let range = html.range(of: marker) {
+                let end = html.index(range.lowerBound, offsetBy: 4000, limitedBy: html.endIndex) ?? html.endIndex
+                let block = String(html[range.lowerBound..<end])
+                if let offscreen = extractFirstRegexGroup(in: block, pattern: #"(?is)<span[^>]*class=["'][^"']*a-offscreen[^"']*["'][^>]*>\s*([^<]+)\s*</span>"#),
+                   let parsed = parseFormattedPrice(offscreen) {
+                    return (parsed.price, parsed.currencyCode ?? fallbackCurrency)
+                }
+                if let whole = extractFirstRegexGroup(in: block, pattern: #"(?is)class=["'][^"']*a-price-whole[^"']*["'][^>]*>\s*([0-9][0-9,]*)"#),
+                   let wholeVal = Money.parse(whole.replacingOccurrences(of: ".", with: "")) {
+                    let frac = extractFirstRegexGroup(in: block, pattern: #"(?is)class=["'][^"']*a-price-fraction[^"']*["'][^>]*>\s*([0-9]{1,3})"#)
+                    let composed = frac.map { "\(Int(wholeVal)).\($0)" } ?? "\(Int(wholeVal))"
+                    if let parsedVal = Money.parse(composed), parsedVal > 0 {
+                        let sym = extractFirstRegexGroup(in: block, pattern: #"(?is)class=["'][^"']*a-price-symbol[^"']*["'][^>]*>\s*([^<\s]+)"#)
+                        return (parsedVal, normalizeCurrencyCode(sym) ?? fallbackCurrency)
+                    }
+                }
+            }
+        }
+
+        // C. twister-plus / buyingPrice JSON embedded on Amazon product pages
+        if let rawTwister = extractFirstRegexGroup(in: html, pattern: #"(?is)id=["']twister-plus-price-data-price["'][^>]*value=["']([0-9][0-9.,]*)["']"#),
+           let parsed = parseFormattedPrice(rawTwister) {
+            let unit = normalizeCurrencyCode(
+                extractFirstRegexGroup(in: html, pattern: #"(?is)id=["']twister-plus-price-data-price-unit["'][^>]*value=["']([^"']+)["']"#)
+            )
+            return (parsed.price, unit ?? parsed.currencyCode ?? fallbackCurrency)
+        }
+
+        // D. Global fallback of a-price-whole within 400 chars of its own symbol/fraction
+        if let wholeRegex = try? NSRegularExpression(pattern: #"(?is)class=["'][^"']*a-price-whole[^"']*["'][^>]*>\s*([0-9][0-9,]*)"#),
+           let m = wholeRegex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+           let r = Range(m.range(at: 1), in: html),
+           let wholeVal = Money.parse(String(html[r]).replacingOccurrences(of: ".", with: "")) {
+            let startSym = html.index(r.lowerBound, offsetBy: -220, limitedBy: html.startIndex) ?? html.startIndex
+            let endFrac = html.index(r.upperBound, offsetBy: 220, limitedBy: html.endIndex) ?? html.endIndex
+            let symBlock = String(html[startSym..<r.lowerBound])
+            let fracBlock = String(html[r.upperBound..<endFrac])
+            let frac = extractFirstRegexGroup(in: fracBlock, pattern: #"(?is)class=["'][^"']*a-price-fraction[^"']*["'][^>]*>\s*([0-9]{1,3})"#)
+            let sym = extractFirstRegexGroup(in: symBlock, pattern: #"(?is)class=["'][^"']*a-price-symbol[^"']*["'][^>]*>\s*([^<\s]+)"#)
+            let composed = frac.map { "\(Int(wholeVal)).\($0)" } ?? "\(Int(wholeVal))"
+            if let parsedVal = Money.parse(composed), parsedVal > 0 {
+                return (parsedVal, normalizeCurrencyCode(sym) ?? fallbackCurrency)
+            }
+        }
+        return nil
+    }
+
+    private static func extractAliExpressPrice(in html: String, fallbackCurrency: String?) -> (price: Double, currencyCode: String?)? {
+        // 1. Structured AliExpress activity / min SKU price objects (handles {"currency":"USD","value":12.99} or {"value":12.99,"currency":"USD"})
+        let objectKeys = ["minActivityAmount", "minAmount", "skuActivityAmount", "skuAmount", "salePrice"]
+        for key in objectKeys {
+            let pat = "(?is)\"\(key)\"\\s*:\\s*\\{([^}]{1,300})\\}"
+            if let body = extractFirstRegexGroup(in: html, pattern: pat),
+               let valRaw = extractFirstRegexGroup(in: body, pattern: #"(?i)"(?:value|minPrice|amount|formatedAmount)"\s*:\s*"?([0-9][0-9.,]*)"?"#),
+               let val = Money.parse(valRaw), val > 0 {
+                let cur = normalizeCurrencyCode(
+                    extractFirstRegexGroup(in: body, pattern: #"(?i)"(?:currency|currencyCode)"\s*:\s*"([^"]+)""#)
+                )
+                return (val, cur ?? fallbackCurrency)
+            }
+        }
+
+        // 2. Formatted AliExpress activity/sale price strings ("BD 4.52", "US $12.99", "SAR 48.50")
+        let formattedPatterns = [
+            #"(?i)"formatedActivityPrice"\s*:\s*"([^"]+)""#,
+            #"(?i)"formattedActivityPrice"\s*:\s*"([^"]+)""#,
+            #"(?i)"actMinPrice"\s*:\s*"?([0-9][0-9.,]*)"?"#,
+            #"(?i)"formatedPrice"\s*:\s*"([^"]+)""#,
+            #"(?i)"formattedPrice"\s*:\s*"([^"]+)""#
+        ]
+        let runParamsCur = normalizeCurrencyCode(
+            extractFirstRegexGroup(in: html, pattern: #"(?i)"(?:tradeCurrency|currencyCode|tradeCurrencyCode)"\s*:\s*"([^"]+)""#)
+        )
+        for pat in formattedPatterns {
+            if let raw = extractFirstRegexGroup(in: html, pattern: pat),
+               let parsed = parseFormattedPrice(raw) {
+                return (parsed.price, parsed.currencyCode ?? runParamsCur ?? fallbackCurrency)
+            }
+        }
+        return nil
+    }
+
+    private static func extractRetailJSONPrice(in html: String, fallbackCurrency: String?) -> (price: Double, currencyCode: String?)? {
+        let retailPatterns = [
+            #"(?i)"(?:priceAmount|final_price|finalPrice|sellingPrice|offerPrice|currentPrice|sale_price|salePrice)"\s*:\s*"?([0-9][0-9,]*(?:\.[0-9]{1,3})?)"?"#,
+            #"(?i)data-price-amount=["']([0-9][0-9,]*(?:\.[0-9]{1,3})?)["']"#
+        ]
+        for pat in retailPatterns {
+            if let regex = try? NSRegularExpression(pattern: pat),
+               let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+               let r = Range(match.range(at: 1), in: html),
+               let val = Money.parse(String(html[r])), val > 0 {
+                let aroundStart = html.index(r.lowerBound, offsetBy: -120, limitedBy: html.startIndex) ?? html.startIndex
+                let aroundEnd = html.index(r.upperBound, offsetBy: 120, limitedBy: html.endIndex) ?? html.endIndex
+                let ctx = String(html[aroundStart..<aroundEnd])
+                let cur = normalizeCurrencyCode(
+                    extractFirstRegexGroup(in: ctx, pattern: #"(?i)"(?:currency|currencyCode|priceCurrency)"\s*:\s*"([^"]+)""#)
+                )
+                return (val, cur ?? fallbackCurrency)
+            }
+        }
+        return nil
+    }
+
+    static func parseFormattedPrice(_ raw: String) -> (price: Double, currencyCode: String?)? {
+        let cleaned = decodeHTMLEntities(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let currency = normalizeCurrencyCode(cleaned)
+
+        // Extract numeric token, supporting both US ("1,299.99") and European ("1.299,99" / "49,99") formats
+        guard let numRaw = extractFirstRegexGroup(in: cleaned, pattern: #"([0-9][0-9.,]*)"#) else {
+            return nil
+        }
+        var numStr = numRaw
+        if numStr.contains(",") && numStr.contains(".") {
+            if let lastComma = numStr.lastIndex(of: ","), let lastDot = numStr.lastIndex(of: "."), lastComma > lastDot {
+                // e.g. 1.299,99 -> 1299.99
+                numStr = numStr.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
+            } else {
+                numStr = numStr.replacingOccurrences(of: ",", with: "")
+            }
+        } else if numStr.contains(","),
+                  numStr.range(of: #",[0-9]{1,2}$"#, options: .regularExpression) != nil {
+            // e.g. 49,99 -> 49.99
+            numStr = numStr.replacingOccurrences(of: ",", with: ".")
+        }
+        guard let val = Money.parse(numStr), val > 0 else { return nil }
+        return (val, currency)
     }
 
     private static func extractFirstRegexGroup(in text: String, pattern: String) -> String? {
@@ -478,12 +908,26 @@ enum InsightsAIService {
         guard let raw else { return nil }
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if s.isEmpty { return nil }
-        let codes = ["BHD", "SAR", "AED", "KWD", "QAR", "OMR", "USD", "EUR", "GBP"]
-        if let exact = codes.first(where: { s.contains($0) }) { return exact }
-        if s == "BD" || s.contains("BD ") { return "BHD" }
+        let codes = ["BHD", "SAR", "AED", "KWD", "QAR", "OMR", "USD", "EUR", "GBP", "CAD", "AUD", "JPY", "INR", "CHF", "SGD", "HKD"]
+        if let exact = codes.first(where: { s.range(of: "(?<![A-Z])\($0)(?![A-Z])", options: .regularExpression) != nil }) {
+            return exact
+        }
+        if s.range(of: "(?<![A-Z])(?:CA|C)\\$", options: .regularExpression) != nil { return "CAD" }
+        if s.range(of: "(?<![A-Z])(?:AU|A)\\$", options: .regularExpression) != nil { return "AUD" }
+        if s.range(of: "(?<![A-Z])S\\$", options: .regularExpression) != nil { return "SGD" }
+        if s.range(of: "(?<![A-Z])HK\\$", options: .regularExpression) != nil { return "HKD" }
+        if s == "BD" || s.range(of: "(?<![A-Z])BD(?=[0-9\\s.])", options: .regularExpression) != nil { return "BHD" }
+        if s == "SR" || s.range(of: "(?<![A-Z])SR(?=[0-9\\s.])", options: .regularExpression) != nil || s.contains("ر.س") { return "SAR" }
+        if s.contains("د.ب") { return "BHD" }
+        if s.contains("د.إ") { return "AED" }
+        if s.contains("د.ك") { return "KWD" }
+        if s.contains("ر.ق") { return "QAR" }
+        if s.contains("ر.ع") { return "OMR" }
         if s.contains("$") { return "USD" }
         if s.contains("€") { return "EUR" }
         if s.contains("£") { return "GBP" }
+        if s.contains("¥") { return "JPY" }
+        if s.contains("₹") { return "INR" }
         return nil
     }
 
@@ -503,7 +947,14 @@ enum InsightsAIService {
             "OMR": 0.3845,
             "KWD": 0.307,
             "EUR": 0.92,
-            "GBP": 0.79
+            "GBP": 0.79,
+            "CAD": 1.39,
+            "AUD": 1.54,
+            "JPY": 152.0,
+            "INR": 84.5,
+            "CHF": 0.88,
+            "SGD": 1.34,
+            "HKD": 7.78
         ]
         guard let srcRate = perUSD[src], let dstRate = perUSD[target], srcRate > 0 else {
             return amount
