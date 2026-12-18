@@ -960,20 +960,18 @@ struct InsightsProjectionTests {
 
         // Net changes on BisB after salary: -100 + 200 - 80 - 5 - 40 = -25 -> 1200 - 25 = 1175
         // Net changes on Cash after -15d creation: -50 + 40 = -10 -> opening Cash = 140 - (-10) = 150
-        let settings = AppSettings()
-        settings.cycleDay = cal.component(.day, from: salaryDay)
+        let prevCycle = UserDefaults.standard.integer(forKey: Keys.cycleStartDay)
+        defer { UserDefaults.standard.set(prevCycle, forKey: Keys.cycleStartDay) }
+        UserDefaults.standard.set(cal.component(.day, from: salaryDay), forKey: Keys.cycleStartDay)
 
         let finance = Finance(
-            accounts: [bisb, cash, loan],
             transactions: [salary, cardSpend, cashSpend, incomingTransfer, outgoingTransfer, bankFee, internalTopUp],
-            budgets: [],
-            bills: [],
-            goals: [],
-            settings: settings,
-            now: now
+            accounts: [bisb, cash, loan],
+            now: now,
+            sharedExpenseOverlay: .empty
         )
 
-        let proj = FinancialProjectionEngine.project(finance: finance, settings: settings, now: now)
+        let proj = FinancialProjectionEngine.project(finance: finance, period: .oneMonth, currency: "BHD")
         // Starting point on salary date = 1200 (BisB) + 150 (Cash) = 1350 (salary not counted twice)
         #expect(proj.actualPoints.count == 11)
         #expect(cal.isDate(try #require(proj.actualPoints.first?.date), inSameDayAs: salaryDay))
@@ -1047,18 +1045,17 @@ struct InsightsProjectionTests {
         salary.smsTransactionType = .income
         salary.smsBalance = 500.0
 
-        let settings = AppSettings()
-        settings.cycleDay = cal.component(.day, from: salaryDay)
+        let prevCycle = UserDefaults.standard.integer(forKey: Keys.cycleStartDay)
+        defer { UserDefaults.standard.set(prevCycle, forKey: Keys.cycleStartDay) }
+        UserDefaults.standard.set(cal.component(.day, from: salaryDay), forKey: Keys.cycleStartDay)
+
         let scoped = Finance(
-            accounts: [bisb, cash, gold],
             transactions: [salary],
-            budgets: [],
-            bills: [],
-            goals: [],
-            settings: settings,
-            now: now
+            accounts: [bisb, cash, gold],
+            now: now,
+            sharedExpenseOverlay: .empty
         )
-        let proj = FinancialProjectionEngine.project(finance: scoped, settings: settings, now: now)
+        let proj = FinancialProjectionEngine.project(finance: scoped, period: .oneMonth, currency: "BHD")
         #expect(proj.actualPoints.count == 11)
         // Before Gold was created (day -10 ..< day -4): BisB (500) + Cash (100) = 600
         for idx in 0..<6 {

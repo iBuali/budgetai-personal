@@ -1017,8 +1017,7 @@ enum FinancialProjectionEngine {
         let actualPoints = buildHistoricalTimeline(
             finance: f,
             now: now,
-            settings: settings,
-            cycleStart: cycleWindow.start,
+            cycleStart: cycleInterval.start,
             calendar: cal
         )
 
@@ -2119,7 +2118,6 @@ enum FinancialProjectionEngine {
     private static func buildHistoricalTimeline(
         finance f: Finance,
         now: Date,
-        settings: AppSettings,
         cycleStart: Date,
         calendar cal: Calendar
     ) -> [ProjectionTimelinePoint] {
@@ -2269,7 +2267,7 @@ enum FinancialProjectionEngine {
         let explicitKeywords = ["salary", "payroll", "wages", "stipend", "راتب", "رواتب", "معاش"]
         let explicitSalaries = pastTxs.filter { tx in
             guard tx.isOrdinaryIncome, tx.amount > 0, matchesPreferredAccount(tx) else { return false }
-            let haystack = "\(tx.merchant) \(tx.note) \(tx.rawText) \(tx.smsClassificationReason) \(tx.categoryRaw)".lowercased()
+            let haystack = "\(tx.merchant) \(tx.note) \(tx.rawText ?? "") \(tx.smsClassificationReason) \(tx.categoryRaw)".lowercased()
             return explicitKeywords.contains(where: { haystack.contains($0) })
         }
 
