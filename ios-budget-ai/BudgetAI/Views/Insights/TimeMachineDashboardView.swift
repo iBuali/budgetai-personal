@@ -642,6 +642,12 @@ struct TimeMachineDashboardView: View {
             ? p.horizonEnd
             : (Calendar.current.date(byAdding: .day, value: 1, to: minChartDate) ?? p.horizonEnd)
 
+        let isSalaryStartPoint: Bool = {
+            guard let pt = scrubbedPoint, pt.isActual, p.actualPoints.count >= 2 else { return false }
+            return pt.id == p.actualPoints[0].id
+                && Calendar.current.isDate(p.actualPoints[0].date, inSameDayAs: p.actualPoints[1].date)
+        }()
+
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("Balance Projection")
@@ -649,7 +655,8 @@ struct TimeMachineDashboardView: View {
                     .foregroundStyle(Theme.ink)
                 Spacer()
                 if let pt = scrubbedPoint {
-                    Text(pt.isActual ? "Actual · \(pt.date.formatted(.dateTime.day().month(.abbreviated)))" : "Projected · \(pt.date.formatted(.dateTime.day().month(.abbreviated)))")
+                    let prefix = isSalaryStartPoint ? "Start" : (pt.isActual ? "Actual" : "Projected")
+                    Text("\(prefix) · \(pt.date.formatted(.dateTime.day().month(.abbreviated)))")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(pt.isActual ? Theme.secondaryInk : Theme.cobalt)
                         .lineLimit(1)
@@ -659,7 +666,7 @@ struct TimeMachineDashboardView: View {
             if let pt = scrubbedPoint {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(pt.isActual ? "Actual Balance" : "Committed")
+                        Text(isSalaryStartPoint ? "Starting Balance" : (pt.isActual ? "Actual Balance" : "Committed"))
                             .font(.caption2)
                             .foregroundStyle(Theme.secondaryInk)
                         Text(Money.format(pt.balance, currency))
@@ -801,7 +808,7 @@ struct TimeMachineDashboardView: View {
                         )
                         .foregroundStyle(Theme.ink)
                         .lineStyle(StrokeStyle(lineWidth: 2.5))
-                        .interpolationMethod(.catmullRom)
+                        .interpolationMethod(.monotone)
                     }
 
                     // Shaded variable spending band (25th-75th percentile, weekday-aware) when sufficient history exists

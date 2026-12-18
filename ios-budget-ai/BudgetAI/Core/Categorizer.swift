@@ -2552,7 +2552,7 @@ enum SMSParser {
 
     private static func balanceWithCurrency(in raw: String) -> (value: Double, currency: String?)? {
         let text = normalizeText(raw).replacingOccurrences(of: "\n", with: " ")
-        let balLabels = "(?:avl\\.?\\s*bal(?:ance)?|available\\s*(?:bal(?:ance)?)?|a/c\\s*bal(?:ance)?|current\\s*bal(?:ance)?|new\\s*bal(?:ance)?|bal(?:ance)?|الرصيد\\s*المتاح|الرصيد\\s*الحالي|الرصيد\\s*الفعلي|إجمالي\\s*الرصيد|رصيدك|الرصيد)"
+        let balLabels = "(?:(?:avl|avail)\\.?\\s*bal(?:ance)?\\.?|available\\s*(?:bal(?:ance)?\\.?)?|a/c\\s*bal(?:ance)?\\.?|current\\s*bal(?:ance)?\\.?|new\\s*bal(?:ance)?\\.?|bal(?:ance)?\\.?|الرصيد\\s*المتاح|الرصيد\\s*الحالي|الرصيد\\s*الفعلي|إجمالي\\s*الرصيد|رصيدك|الرصيد)"
         let specs: [(pattern: String, currencyGroup: Int?, valueGroup: Int)] = [
             // Currency before number: "Balance BHD263.195", "Balance USD 6.25"
             ("(?i)\\b\(balLabels)\\s*(?:is|:|-|=)?\\s*(\(allCurrencyPattern))\\s*\\.?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)", 1, 2),
@@ -2773,7 +2773,7 @@ enum SMSParser {
 
     private static func strippingBalanceClause(from text: String) -> String {
         text.replacingOccurrences(
-            of: "(?i)\\b(?:avl\\.?\\s*bal(?:ance)?|available\\s*(?:bal(?:ance)?)?|a/c\\s*bal(?:ance)?|current\\s*bal(?:ance)?|new\\s*bal(?:ance)?|bal(?:ance)?|الرصيد\\s*المتاح|الرصيد\\s*الحالي|الرصيد\\s*الفعلي|إجمالي\\s*الرصيد|رصيدك|الرصيد)\\s*(?:is|:|-|=)?\\s*(?:\(allCurrencyPattern)|\(currencySymbolPattern))?\\s*\\.?\\s*[0-9][0-9,]*(?:\\.[0-9]+)?\\s*(?:\(allCurrencyPattern))?",
+            of: "(?i)\\b(?:(?:avl|avail)\\.?\\s*bal(?:ance)?\\.?|available\\s*(?:bal(?:ance)?\\.?)?|a/c\\s*bal(?:ance)?\\.?|current\\s*bal(?:ance)?\\.?|new\\s*bal(?:ance)?\\.?|bal(?:ance)?\\.?|الرصيد\\s*المتاح|الرصيد\\s*الحالي|الرصيد\\s*الفعلي|إجمالي\\s*الرصيد|رصيدك|الرصيد)\\s*(?:is|:|-|=)?\\s*(?:\(allCurrencyPattern)|\(currencySymbolPattern))?\\s*\\.?\\s*[0-9][0-9,]*(?:\\.[0-9]+)?\\s*(?:\(allCurrencyPattern))?",
             with: " ",
             options: .regularExpression
         )

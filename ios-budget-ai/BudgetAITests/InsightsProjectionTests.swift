@@ -660,14 +660,16 @@ struct InsightsProjectionTests {
 
         let this1 = MoneyTransaction(amount: 40.0, isIncome: false, merchant: "Lulu", category: .groceries, date: cal.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 12))!, source: .sms, accountID: bank.id)
         let this2 = MoneyTransaction(amount: 60.0, isIncome: false, merchant: "Talabat", category: .dining, date: cal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 12))!, source: .sms, accountID: bank.id)
-        let transferExcluded = MoneyTransaction(amount: 200.0, isIncome: false, merchant: "Savings", category: .internalTransfer, date: cal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 12))!, source: .sms, accountID: bank.id)
+        let bankTransferIncluded = MoneyTransaction(amount: 200.0, isIncome: false, merchant: "Savings", category: .internalTransfer, date: cal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 12))!, source: .sms, accountID: bank.id)
+        let incomingTransferExcluded = MoneyTransaction(amount: 90.0, isIncome: true, merchant: "Friend Transfer", category: .transferIn, date: cal.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 12))!, source: .sms, accountID: bank.id)
+        incomingTransferExcluded.smsTransactionType = .transferIn
 
         // Last month: BD 150 before same day-offset (Oct 25..Nov 13), plus BD 90 later (Nov 20) -> 240 full
         let last1 = MoneyTransaction(amount: 150.0, isIncome: false, merchant: "Rent", category: .bills, date: cal.date(from: DateComponents(year: 2026, month: 10, day: 28, hour: 12))!, source: .sms, accountID: bank.id)
         let last2 = MoneyTransaction(amount: 90.0, isIncome: false, merchant: "Mall", category: .shopping, date: cal.date(from: DateComponents(year: 2026, month: 11, day: 20, hour: 12))!, source: .sms, accountID: bank.id)
 
         let finance = Finance(
-            transactions: [this1, this2, transferExcluded, last1, last2],
+            transactions: [this1, this2, bankTransferIncluded, incomingTransferExcluded, last1, last2],
             accounts: [bank],
             budgets: [],
             goals: [],
@@ -679,15 +681,70 @@ struct InsightsProjectionTests {
         let comp = FinancialProjectionEngine.monthlyExpenseComparison(finance: finance, currency: "BHD")
         #expect(comp.currentDayNumber == 20)
         #expect(comp.totalDaysInCycle == 30)
-        #expect(abs(comp.thisMonthTotalSoFar - 100.0) < 0.01)
+        #expect(abs(comp.thisMonthTotalSoFar - 300.0) < 0.01)
         #expect(abs(comp.lastMonthTotalAtSameDay - 150.0) < 0.01)
         #expect(abs(comp.lastMonthFullTotal - 240.0) < 0.01)
-        #expect(comp.isSpendingLess == true)
-        #expect(comp.headline == "So far, you're spending less than last month.")
+        #expect(comp.isSpendingLess == false)
+        #expect(comp.headline == "So far, you're spending more than last month.")
         #expect(comp.thisMonthPoints.count == 20)
         #expect(comp.lastMonthUpToTodayPoints.count == 20)
         #expect(comp.lastMonthAfterTodayPoints.first?.dayNumber == 20)
         #expect(comp.lastMonthAfterTodayPoints.last?.dayNumber == 30)
+    }
+
+    @Test func monthlyExpenseComparisonCombinesBankTransfersAndCountsFullLinkedTransactionTotalOnly() {
+        let cal = Calendar(identifier: .gregorian)
+        let prevCycle = UserDefaults.standard.integer(forKey: Keys.cycleStartDay)
+        defer { UserDefaults.standard.set(prevCycle, forKey: Keys.cycleStartDay) }
+        UserDefaults.standard.set(22, forKey: Keys.cycleStartDay)
+
+        let now = cal.date(from: DateComponents(year: 2026, month: 11, day: 24, hour: 14))!
+        let nov22 = cal.date(from: DateComponents(year: 2026, month: 11, day: 22, hour: 12))!
+        let nov23 = cal.date(from: DateComponents(year: 2026, month: 11, day: 23, hour: 12))!
+
+        let bisb = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 1_000.0)
+        let visa = Account(name: "Visa", kind: .creditCard, institution: "BisB", balance: 100.0)
+
+        let exp1 = MoneyTransaction(amount: 26.598, isIncome: false, merchant: "Batelco & Groceries", category: .bills, date: nov22, source: .sms, accountID: bisb.id)
+        let visaPay = MoneyTransaction(amount: 616.610, isIncome: false, merchant: "Payment to Visa", category: .visaTransfer, date: nov22, source: .sms, accountID: bisb.id)
+        visaPay.smsTransactionType = .internalTransfer
+        visaPay.toAccountID = visa.id
+        let internalOut = MoneyTransaction(amount: 0.100, isIncome: false, merchant: "BisB -> ila", category: .internalTransfer, date: nov22, source: .sms, accountID: bisb.id)
+        internalOut.smsTransactionType = .internalTransfer
+        let transferOut = MoneyTransaction(amount: 3.200, isIncome: false, merchant: "IBAN ending 0004", category: .transfers, date: nov23, source: .sms, accountID: bisb.id)
+        transferOut.smsTransactionType = .transferOut
+
+        // Shared expense BD 100.000 linked to BD 40.000 incoming transfer -> adds 100.000 only (neither 60.000 nor 140.000)
+        let sharedDinner = MoneyTransaction(amount: 100.0, isIncome: false, merchant: "Dinner", category: .dining, date: nov23, source: .sms, accountID: bisb.id)
+        let linkedIncoming = MoneyTransaction(amount: 40.0, isIncome: true, merchant: "Friend", category: .transferIn, date: nov23, source: .sms, accountID: bisb.id)
+        linkedIncoming.smsTransactionType = .transferIn
+
+        let adjustment = SharedExpenseAdjustment(
+            originalTransactionID: sharedDinner.id,
+            reimbursementAllocations: [ReimbursementAllocation(reimbursementTransactionID: linkedIncoming.id, allocatedAmount: 40.0)],
+            originalExpenseAmount: 100.0,
+            personalAmount: 60.0,
+            reimbursableAmount: 40.0,
+            effectiveCategoryRaw: SpendCategory.dining.rawValue,
+            aiConfidence: 0.95,
+            explanation: "Linked friend share",
+            confirmationSource: .userConfirmed
+        )
+        let overlay = SharedExpenseOverlay(adjustments: [adjustment])
+
+        let finance = Finance(
+            transactions: [exp1, visaPay, internalOut, transferOut, sharedDinner, linkedIncoming],
+            accounts: [bisb, visa],
+            budgets: [],
+            goals: [],
+            bills: [],
+            now: now,
+            sharedExpenseOverlay: overlay
+        )
+
+        let comp = FinancialProjectionEngine.monthlyExpenseComparison(finance: finance, currency: "BHD")
+        let expected = 26.598 + 616.610 + 0.100 + 3.200 + 100.0
+        #expect(abs(comp.thisMonthTotalSoFar - expected) < 0.001)
     }
 
     @Test func timeMachineAccountFilterIncludesAssetsAndLoansLiabilities() {
@@ -1066,5 +1123,132 @@ struct InsightsProjectionTests {
             #expect(abs(proj.actualPoints[idx].balance - 1_400.0) < 0.01)
         }
         #expect(abs((proj.actualPoints.last?.balance ?? 0) - scoped.netWorth) < 0.001)
+    }
+
+    @Test func timeMachineParsesAvailBalDotStartsAt1748AndDeductsNov22TransactionsChronologically() throws {
+        let cal = Calendar(identifier: .gregorian)
+        let prevCycle = UserDefaults.standard.integer(forKey: Keys.cycleStartDay)
+        defer { UserDefaults.standard.set(prevCycle, forKey: Keys.cycleStartDay) }
+        UserDefaults.standard.set(22, forKey: Keys.cycleStartDay)
+
+        let nov22 = cal.date(from: DateComponents(year: 2026, month: 11, day: 22, hour: 0))!
+        let nov25 = cal.date(from: DateComponents(year: 2026, month: 11, day: 25, hour: 12))!
+        let dec14 = cal.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 10))!
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: 12))!
+
+        let salarySMS = "Your BHD1557.477 salary has been credited to A/C ending3876. Avail. Bal. BHD1748.107."
+        #expect(abs((SMSParser.balance(in: salarySMS) ?? 0) - 1_748.107) < 0.001)
+
+        // BisB after 22 Nov (-643.308) + later spending; Visa/Cash/Gold added on Dec 14
+        let bisb = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 795.772)
+        bisb.createdAt = nov22
+        let visa = Account(name: "Visa", kind: .creditCard, institution: "BisB", balance: 1_531.474)
+        visa.createdAt = dec14
+        let cash = Account(name: "Cash", kind: .cash, institution: "", balance: 40.0)
+        cash.createdAt = dec14
+        let gold = Account(name: "Gold", kind: .investment, institution: "", balance: 800.0)
+        gold.createdAt = dec14
+
+        // Simulate existing saved Salary transaction whose `smsBalance` was previously nil
+        let salary = MoneyTransaction(
+            amount: 1_557.477,
+            isIncome: true,
+            merchant: "Salary",
+            category: .income,
+            date: nov22.addingTimeInterval(9 * 3600 + 7 * 60),
+            source: .sms,
+            accountID: bisb.id
+        )
+        salary.smsTransactionType = .income
+        salary.rawText = salarySMS
+        salary.smsBalance = nil
+
+        // Exact 22 Nov transactions from the user's screenshot
+        let visaPay = MoneyTransaction(
+            amount: 616.610,
+            isIncome: false,
+            merchant: "Payment to Visa",
+            category: .visaTransfer,
+            date: nov22.addingTimeInterval(12 * 3600),
+            source: .sms,
+            accountID: bisb.id
+        )
+        visaPay.smsTransactionType = .internalTransfer
+        visaPay.toAccountID = visa.id
+
+        let internalIla = MoneyTransaction(
+            amount: 0.100,
+            isIncome: false,
+            merchant: "BisB -> ila",
+            category: .internalTransfer,
+            date: nov22.addingTimeInterval(14 * 3600 + 55 * 60),
+            source: .sms,
+            accountID: bisb.id
+        )
+        internalIla.smsTransactionType = .internalTransfer
+
+        let batelco1 = MoneyTransaction(
+            amount: 8.448,
+            isIncome: false,
+            merchant: "Batelco",
+            category: .bills,
+            date: nov22.addingTimeInterval(17 * 3600 + 2 * 60),
+            source: .sms,
+            accountID: bisb.id
+        )
+        batelco1.smsTransactionType = .expense
+
+        let batelco2 = MoneyTransaction(
+            amount: 17.500,
+            isIncome: false,
+            merchant: "Batelco",
+            category: .bills,
+            date: nov22.addingTimeInterval(17 * 3600 + 5 * 60),
+            source: .sms,
+            accountID: bisb.id
+        )
+        batelco2.smsTransactionType = .expense
+
+        let groceries = MoneyTransaction(
+            amount: 0.650,
+            isIncome: false,
+            merchant: "IBAN ending 0000",
+            category: .groceries,
+            date: nov22.addingTimeInterval(18 * 3600 + 55 * 60),
+            source: .sms,
+            accountID: bisb.id
+        )
+        groceries.smsTransactionType = .expense
+
+        // Follow-up spending on Nov 25
+        let laterSpend = MoneyTransaction(
+            amount: 309.027,
+            isIncome: false,
+            merchant: "Shopping",
+            category: .shopping,
+            date: nov25,
+            source: .sms,
+            accountID: bisb.id
+        )
+        laterSpend.smsTransactionType = .expense
+
+        let finance = Finance(
+            transactions: [salary, visaPay, internalIla, batelco1, batelco2, groceries, laterSpend],
+            accounts: [bisb, cash, gold, visa],
+            now: now,
+            sharedExpenseOverlay: .empty
+        )
+
+        let proj = FinancialProjectionEngine.project(finance: finance, period: .oneMonth, currency: "BHD")
+        #expect(proj.actualPoints.count >= 4)
+        // First point on 22 Nov starts at 1,748.107 from "Avail. Bal. BHD1748.107."
+        #expect(cal.isDate(proj.actualPoints[0].date, inSameDayAs: nov22))
+        #expect(abs(proj.actualPoints[0].balance - 1_748.107) < 0.001)
+        // End of 22 Nov reflects 1748.107 - 616.610 - 0.100 - 8.448 - 17.500 - 0.650 = 1,104.799
+        #expect(cal.isDate(proj.actualPoints[1].date, inSameDayAs: nov22))
+        #expect(abs(proj.actualPoints[1].balance - 1_104.799) < 0.001)
+        // Dec 18 (Today) matches Net Worth (795.772 + 40 + 800 - 1531.474 = 104.298)
+        #expect(abs((proj.actualPoints.last?.balance ?? 0) - finance.netWorth) < 0.001)
+        #expect(abs(proj.startingBalance - finance.netWorth) < 0.001)
     }
 }

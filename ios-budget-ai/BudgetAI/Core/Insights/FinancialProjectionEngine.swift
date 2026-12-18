@@ -2006,14 +2006,39 @@ enum FinancialProjectionEngine {
             max(1, (cal.dateComponents([.day], from: thisStart, to: today).day ?? 0) + 1)
         )
 
+        let bankAccountIDs = Set(f.accounts.filter { $0.kind == .bank }.map(\.id))
+
+        func isIncludedInExpensePace(_ tx: MoneyTransaction) -> Bool {
+            guard !tx.isPending else { return false }
+            if tx.isSpending || f.sharedExpenseOverlay.isIncludedAsAdjustedExpense(tx) {
+                return true
+            }
+            // For bank accounts, combine outgoing transfers, internal transfers, and Visa payments with expenses.
+            guard let accID = tx.accountID, bankAccountIDs.contains(accID) else { return false }
+            let effType = tx.effectiveTransactionType
+            let isInflow = tx.isIncome || effType == .transferIn || effType == .income || effType == .refund || tx.category == .transferIn
+            guard !isInflow else { return false }
+            return tx.isTransfer
+                || effType == .transferOut
+                || effType == .internalTransfer
+                || tx.category == .visaTransfer
+        }
+
+        func expensePaceAmount(for tx: MoneyTransaction) -> Double {
+            // If linked to an incoming transfer (reimbursement), count the total of this transaction only.
+            if let adj = f.sharedExpenseOverlay.activeAdjustment(for: tx.id),
+               !adj.reimbursementAllocations.isEmpty {
+                return tx.amount
+            }
+            return f.sharedExpenseOverlay.effectiveSpendingAmount(for: tx)
+        }
+
         var seenIDs = Set<UUID>()
         var allSpending: [MoneyTransaction] = []
-        for tx in f.spendingTransactions where seenIDs.insert(tx.id).inserted {
+        for tx in f.transactions where isIncludedInExpensePace(tx) && seenIDs.insert(tx.id).inserted {
             allSpending.append(tx)
         }
-        for tx in visaTransactions where !tx.isPending
-            && (tx.isSpending || f.sharedExpenseOverlay.isIncludedAsAdjustedExpense(tx))
-            && seenIDs.insert(tx.id).inserted {
+        for tx in visaTransactions where isIncludedInExpensePace(tx) && seenIDs.insert(tx.id).inserted {
             allSpending.append(tx)
         }
 
@@ -2022,7 +2047,7 @@ enum FinancialProjectionEngine {
         let endOfToday = cal.date(byAdding: .day, value: 1, to: today) ?? f.now.addingTimeInterval(86_400)
 
         for tx in allSpending {
-            let amt = f.sharedExpenseOverlay.effectiveSpendingAmount(for: tx)
+            let amt = expensePaceAmount(for: tx)
             guard amt > 0 else { continue }
             if tx.date >= thisInterval.start && tx.date < min(thisInterval.end, endOfToday) {
                 let dNum = min(
@@ -2164,6 +2189,7 @@ enum FinancialProjectionEngine {
 
         let salaryBankID = salaryTx?.accountID ?? primaryFallbackID
         var totalByDay = Array(repeating: 0.0, count: days.count)
+        var startOfFirstDayTotal = 0.0
 
         for acc in nwAccounts {
             if acc.kind == .loan { continue }
@@ -2181,14 +2207,25 @@ enum FinancialProjectionEngine {
                     postByDay[txDay, default: 0] += eff
                 }
 
+                let resolvedSalarySMSBalance: Double? = {
+                    if let direct = sal.smsBalance, !sal.smsBalanceIsCardLimit {
+                        return direct
+                    }
+                    if let raw = sal.rawText, !sal.smsBalanceIsCardLimit {
+                        return SMSParser.balance(in: raw)
+                    }
+                    return nil
+                }()
+
                 let bankStartAfterSalary: Double
-                if let smsBal = sal.smsBalance {
+                if let smsBal = resolvedSalarySMSBalance {
                     bankStartAfterSalary = smsBal
                 } else {
                     let totalPostDelta = postByDay.values.reduce(0, +)
                     bankStartAfterSalary = currentNW - totalPostDelta
                 }
 
+                startOfFirstDayTotal += bankStartAfterSalary
                 var running = bankStartAfterSalary
                 for i in days.indices {
                     running += (postByDay[days[i]] ?? 0)
@@ -2197,15 +2234,18 @@ enum FinancialProjectionEngine {
                 continue
             }
 
-            let isAssetCreatedAfterStart: Bool = {
-                guard acc.kind != .bank && !acc.kind.isLiability else { return false }
+            let isCreatedAfterStart: Bool = {
+                guard acc.kind != .bank else { return false }
                 return cal.startOfDay(for: acc.createdAt) > historyStart
             }()
 
             let createdDay = cal.startOfDay(for: acc.createdAt)
-            let activeStartDay = isAssetCreatedAfterStart ? createdDay : historyStart
+            let activeStartDay = isCreatedAfterStart ? createdDay : historyStart
             if activeStartDay > today {
                 totalByDay[days.count - 1] += currentNW
+                if days.count == 1 {
+                    startOfFirstDayTotal += currentNW
+                }
                 continue
             }
 
@@ -2213,7 +2253,7 @@ enum FinancialProjectionEngine {
             var totalDelta = 0.0
             for tx in pastTxs {
                 let inRange: Bool
-                if isAssetCreatedAfterStart {
+                if isCreatedAfterStart {
                     inRange = tx.date >= acc.createdAt
                 } else {
                     inRange = tx.date >= historyStart
@@ -2227,6 +2267,9 @@ enum FinancialProjectionEngine {
             }
 
             let openingBalance = currentNW - totalDelta
+            if activeStartDay <= days[0] {
+                startOfFirstDayTotal += openingBalance
+            }
             var running = openingBalance
             for i in days.indices {
                 let day = days[i]
@@ -2240,6 +2283,21 @@ enum FinancialProjectionEngine {
 
         // Guarantee Today matches `f.netWorth` cleanly
         totalByDay[days.count - 1] = f.netWorth
+
+        if salaryTx != nil && abs(startOfFirstDayTotal - totalByDay[0]) > 0.0005 {
+            var points: [ProjectionTimelinePoint] = []
+            if days.count > 1 {
+                points.append(ProjectionTimelinePoint(date: days[0], balance: startOfFirstDayTotal, isActual: true))
+                points.append(ProjectionTimelinePoint(date: days[0].addingTimeInterval(12 * 3600), balance: totalByDay[0], isActual: true))
+                for i in 1..<days.count {
+                    points.append(ProjectionTimelinePoint(date: days[i], balance: totalByDay[i], isActual: true))
+                }
+            } else {
+                points.append(ProjectionTimelinePoint(date: days[0].addingTimeInterval(-6 * 3600), balance: startOfFirstDayTotal, isActual: true))
+                points.append(ProjectionTimelinePoint(date: days[0], balance: totalByDay[0], isActual: true))
+            }
+            return points
+        }
 
         return zip(days, totalByDay).map { day, val in
             ProjectionTimelinePoint(date: day, balance: val, isActual: true)
