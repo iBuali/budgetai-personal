@@ -1022,6 +1022,7 @@ enum FinancialProjectionEngine {
         )
 
         // Build Projected Timeline (day-by-day simulation from today until horizonEnd)
+        let projectionAnchorDate = max(today, actualPoints.last?.date ?? today)
         var runningBalance = startingBalance + (cashflowByDay[today] ?? 0)
         var cumLowVar = 0.0
         var cumExpectedVar = 0.0
@@ -1029,7 +1030,7 @@ enum FinancialProjectionEngine {
 
         var projectedDaily: [ProjectionTimelinePoint] = [
             ProjectionTimelinePoint(
-                date: today,
+                date: projectionAnchorDate,
                 balance: runningBalance,
                 isActual: false,
                 bandLow: runningBalance,
@@ -2293,8 +2294,8 @@ enum FinancialProjectionEngine {
                     points.append(ProjectionTimelinePoint(date: days[i], balance: totalByDay[i], isActual: true))
                 }
             } else {
-                points.append(ProjectionTimelinePoint(date: days[0].addingTimeInterval(-6 * 3600), balance: startOfFirstDayTotal, isActual: true))
-                points.append(ProjectionTimelinePoint(date: days[0], balance: totalByDay[0], isActual: true))
+                points.append(ProjectionTimelinePoint(date: days[0], balance: startOfFirstDayTotal, isActual: true))
+                points.append(ProjectionTimelinePoint(date: days[0].addingTimeInterval(6 * 3600), balance: totalByDay[0], isActual: true))
             }
             return points
         }

@@ -630,10 +630,12 @@ struct TimeMachineDashboardView: View {
         let allPoints = p.actualPoints + p.projectedPoints
         let rawYMin = allPoints.flatMap { [$0.balance, $0.bandLow, $0.bandHigh] }.min() ?? 0
         let rawYMax = allPoints.flatMap { [$0.balance, $0.bandLow, $0.bandHigh] }.max() ?? 100
-        let includeZero = rawYMin <= 0 || rawYMin < (rawYMax * 0.25)
-        let baseMin = includeZero ? min(0, rawYMin) : rawYMin
-        let baseMax = max(rawYMax, baseMin + 1)
-        let ySpan = baseMax - baseMin
+        let rawSpread = rawYMax - rawYMin
+        let minPad = max(10.0, max(abs(rawYMax), abs(rawYMin)) * 0.08)
+        let includeZero = rawYMin <= 0 || (rawSpread > 1 && rawYMin < (rawYMax * 0.25))
+        let baseMin = includeZero ? min(0, rawYMin) : (rawSpread < minPad ? rawYMin - minPad * 0.5 : rawYMin)
+        let baseMax = rawSpread < minPad ? max(rawYMax + minPad * 0.5, baseMin + minPad) : max(rawYMax, baseMin + 1)
+        let ySpan = max(1.0, baseMax - baseMin)
         let yMin = baseMin - ySpan * 0.08
         let yMax = baseMax + ySpan * 0.22
 
@@ -816,12 +818,12 @@ struct TimeMachineDashboardView: View {
                         ForEach(p.projectedPoints) { pt in
                             AreaMark(
                                 x: .value("Date", pt.date),
-                                yStart: .value("BandLow", pt.bandLow),
-                                yEnd: .value("BandHigh", pt.bandHigh),
+                                yStart: .value("BandLow", max(yMin, min(yMax, pt.bandLow))),
+                                yEnd: .value("BandHigh", max(yMin, min(yMax, pt.bandHigh))),
                                 series: .value("AreaSeries", "VarBand")
                             )
                             .foregroundStyle(Theme.cobalt.opacity(0.14))
-                            .interpolationMethod(.catmullRom)
+                            .interpolationMethod(.monotone)
 
                             LineMark(
                                 x: .value("Date", pt.date),
@@ -830,17 +832,19 @@ struct TimeMachineDashboardView: View {
                             )
                             .foregroundStyle(Theme.cobalt.opacity(0.5))
                             .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [2, 3]))
-                            .interpolationMethod(.catmullRom)
+                            .interpolationMethod(.monotone)
                         }
                     }
 
                     // Committed projected balance area + shortfall zone + dashed line
                     ForEach(p.projectedPoints) { pt in
                         if !p.hasVariableBand {
+                            let fillFloor = max(0, yMin)
+                            let fillCeiling = max(fillFloor, min(yMax, pt.balance))
                             AreaMark(
                                 x: .value("Date", pt.date),
-                                yStart: .value("CommittedStart", min(0, pt.balance)),
-                                yEnd: .value("CommittedEnd", max(0, pt.balance)),
+                                yStart: .value("CommittedStart", fillFloor),
+                                yEnd: .value("CommittedEnd", fillCeiling),
                                 series: .value("AreaSeries", "CommittedFill")
                             )
                             .foregroundStyle(
@@ -850,18 +854,18 @@ struct TimeMachineDashboardView: View {
                                     endPoint: .bottom
                                 )
                             )
-                            .interpolationMethod(.catmullRom)
+                            .interpolationMethod(.monotone)
                         }
 
                         if p.lowestBalance < 0 {
                             AreaMark(
                                 x: .value("Date", pt.date),
-                                yStart: .value("DeficitStart", min(0, pt.balance)),
-                                yEnd: .value("DeficitEnd", 0),
+                                yStart: .value("DeficitStart", max(yMin, min(0, pt.balance))),
+                                yEnd: .value("DeficitEnd", min(yMax, 0)),
                                 series: .value("AreaSeries", "ShortfallZone")
                             )
                             .foregroundStyle(Theme.negative.opacity(0.16))
-                            .interpolationMethod(.catmullRom)
+                            .interpolationMethod(.monotone)
                         }
 
                         LineMark(
@@ -871,7 +875,7 @@ struct TimeMachineDashboardView: View {
                         )
                         .foregroundStyle(p.lowestBalance < 0 ? Theme.negative : (p.payCycleStatus == .tight ? Theme.warning : Theme.cobalt))
                         .lineStyle(StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
-                        .interpolationMethod(.catmullRom)
+                        .interpolationMethod(.monotone)
                     }
 
                     // Today divider kept strictly inside the chart plot so it never overlaps the header
@@ -999,7 +1003,7 @@ struct TimeMachineDashboardView: View {
                     }
                 }
                 .chartYAxis {
-                    AxisMarks(position: .trailing) { v in
+                    AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { v in
                         AxisGridLine().foregroundStyle(Theme.track)
                         AxisValueLabel {
                             if let d = v.as(Double.self) {
@@ -1008,7 +1012,11 @@ struct TimeMachineDashboardView: View {
                         }
                     }
                 }
+                .chartPlotStyle { plot in
+                    plot.clipped()
+                }
                 .frame(height: 235)
+                .clipped()
 
                 // Legend distinguishing Actual, Committed, and Variable Band
                 HStack(spacing: 12) {

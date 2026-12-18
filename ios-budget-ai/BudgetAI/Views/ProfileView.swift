@@ -89,7 +89,7 @@ struct ProfileView: View {
                     Picker(selection: $cycleStartDay) {
                         ForEach(1...28, id: \.self) { d in Text(ordinal(d)).tag(d) }
                     } label: {
-                        row("Month starts on", "calendar", Theme.warning)
+                        row("Salary day start on", "calendar", Theme.warning)
                     }
                     .onChange(of: cycleStartDay) { _, _ in appState.show("Budgets now run \(Cycle.label(Cycle.interval(containing: .now)))") }
                     NavigationLink {

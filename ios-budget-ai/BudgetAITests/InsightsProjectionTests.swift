@@ -747,6 +747,148 @@ struct InsightsProjectionTests {
         #expect(abs(comp.thisMonthTotalSoFar - expected) < 0.001)
     }
 
+    @Test func timeMachineSameDaySalaryKeepsStartAndCurrentPointsOnActualSalaryDate() throws {
+        let cal = Calendar(identifier: .gregorian)
+        let prevCycle = UserDefaults.standard.integer(forKey: Keys.cycleStartDay)
+        defer { UserDefaults.standard.set(prevCycle, forKey: Keys.cycleStartDay) }
+        UserDefaults.standard.set(1, forKey: Keys.cycleStartDay)
+
+        let dec18Start = cal.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: 0))!
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: 20))!
+
+        let bank = Account(name: "Main account", kind: .bank, institution: "BisB", balance: 800.0)
+        bank.createdAt = dec18Start
+
+        let salary = MoneyTransaction(
+            amount: 1_000.0,
+            isIncome: true,
+            merchant: "Salary",
+            category: .income,
+            date: dec18Start.addingTimeInterval(9 * 3600),
+            source: .sms,
+            accountID: bank.id
+        )
+        salary.smsTransactionType = .income
+        salary.smsBalance = 1_000.0
+
+        let spend = MoneyTransaction(
+            amount: 200.0,
+            isIncome: false,
+            merchant: "Purchase",
+            category: .shopping,
+            date: dec18Start.addingTimeInterval(15 * 3600),
+            source: .sms,
+            accountID: bank.id
+        )
+        spend.smsTransactionType = .expense
+
+        let finance = Finance(
+            transactions: [salary, spend],
+            accounts: [bank],
+            now: now,
+            sharedExpenseOverlay: .empty
+        )
+
+        let proj = FinancialProjectionEngine.project(finance: finance, period: .oneMonth, currency: "BHD")
+        #expect(proj.actualPoints.count == 2)
+        // Both points stay strictly on Dec 18 (never Dec 17)
+        #expect(cal.isDate(proj.actualPoints[0].date, inSameDayAs: dec18Start))
+        #expect(cal.isDate(proj.actualPoints[1].date, inSameDayAs: dec18Start))
+        #expect(abs(proj.actualPoints[0].balance - 1_000.0) < 0.001)
+        #expect(abs(proj.actualPoints[1].balance - 800.0) < 0.001)
+        #expect(try #require(proj.projectedPoints.first?.date) >= proj.actualPoints[1].date)
+    }
+
+    @Test func timeMachineCreditCardPaymentDeductsFromBankWithoutDuplicatingCardSpend() throws {
+        let cal = Calendar(identifier: .gregorian)
+        let prevCycle = UserDefaults.standard.integer(forKey: Keys.cycleStartDay)
+        defer { UserDefaults.standard.set(prevCycle, forKey: Keys.cycleStartDay) }
+        UserDefaults.standard.set(1, forKey: Keys.cycleStartDay)
+
+        let dec10 = cal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 0))!
+        let dec12 = cal.date(from: DateComponents(year: 2026, month: 12, day: 12, hour: 12))!
+        let dec15 = cal.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: 12))!
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: 20))!
+
+        // Main bank: 1,000 salary (Dec 10) -> -100 bank spend (Dec 12) -> -100 Visa payment (Dec 15) = 800
+        // Visa card: -100 spend (Dec 12) -> +100 paid from Main bank (Dec 15) = 0 owed
+        let bank = Account(name: "Main account", kind: .bank, institution: "BisB", balance: 800.0)
+        bank.createdAt = dec10
+        let card = Account(name: "tt", kind: .creditCard, institution: "BisB", balance: 0.0)
+        card.createdAt = dec10
+
+        let salary = MoneyTransaction(
+            amount: 1_000.0,
+            isIncome: true,
+            merchant: "Salary",
+            category: .income,
+            date: dec10.addingTimeInterval(9 * 3600),
+            source: .sms,
+            accountID: bank.id
+        )
+        salary.smsTransactionType = .income
+        salary.smsBalance = 1_000.0
+
+        let bankSpend = MoneyTransaction(
+            amount: 100.0,
+            isIncome: false,
+            merchant: "Groceries",
+            category: .groceries,
+            date: dec12,
+            source: .sms,
+            accountID: bank.id
+        )
+        bankSpend.smsTransactionType = .expense
+
+        let cardSpend = MoneyTransaction(
+            amount: 100.0,
+            isIncome: false,
+            merchant: "Online Shop",
+            category: .shopping,
+            date: dec12,
+            source: .sms,
+            accountID: card.id
+        )
+        cardSpend.smsTransactionType = .expense
+
+        let cardPayment = MoneyTransaction(
+            amount: 100.0,
+            isIncome: false,
+            merchant: "Main account → tt",
+            category: .internalTransfer,
+            date: dec15,
+            source: .transfer,
+            accountID: bank.id
+        )
+        cardPayment.toAccountID = card.id
+
+        // 1. Bank-only view (credit card excluded): payment on Dec 15 deducts -100 from bank (900 -> 800)
+        let bankOnly = Finance(
+            transactions: [salary, bankSpend, cardPayment],
+            accounts: [bank],
+            now: now,
+            sharedExpenseOverlay: .empty
+        )
+        let bankProj = FinancialProjectionEngine.project(finance: bankOnly, period: .oneMonth, currency: "BHD")
+        #expect(abs(bankProj.actualPoints[0].balance - 1_000.0) < 0.001)
+        #expect(abs(bankProj.actualPoints[2].balance - 900.0) < 0.001) // Dec 12: 1000 - 100
+        #expect(abs(bankProj.actualPoints[5].balance - 800.0) < 0.001) // Dec 15: 900 - 100
+        #expect(abs((bankProj.actualPoints.last?.balance ?? 0) - 800.0) < 0.001)
+
+        // 2. Bank + Credit Card selected: Dec 12 reflects -100 bank -100 card = 800, Dec 15 payment stays 800 (no duplicate deduction)
+        let combined = Finance(
+            transactions: [salary, bankSpend, cardSpend, cardPayment],
+            accounts: [bank, card],
+            now: now,
+            sharedExpenseOverlay: .empty
+        )
+        let combinedProj = FinancialProjectionEngine.project(finance: combined, period: .oneMonth, currency: "BHD")
+        #expect(abs(combinedProj.actualPoints[0].balance - 1_000.0) < 0.001)
+        #expect(abs(combinedProj.actualPoints[2].balance - 800.0) < 0.001) // Dec 12: 1000 - 100 - 100
+        #expect(abs(combinedProj.actualPoints[5].balance - 800.0) < 0.001) // Dec 15: bank -100 cancels card +100 -> 800 (not 700)
+        #expect(abs((combinedProj.actualPoints.last?.balance ?? 0) - combined.netWorth) < 0.001)
+    }
+
     @Test func timeMachineAccountFilterIncludesAssetsAndLoansLiabilities() {
         let bank = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 1000.0)
         let card = Account(name: "Visa", kind: .creditCard, institution: "BisB", balance: 150.0)
