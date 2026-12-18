@@ -28,10 +28,9 @@ struct ICloudBackupView: View {
             backupService.checkICloudAvailability()
             backupService.refreshAvailableBackups()
         }
-        .confirmationDialog(
+        .alert(
             "Restore from Backup",
             isPresented: $showRestoreConfirmation,
-            titleVisibility: .visible,
             presenting: selectedBackupForRestore
         ) { backup in
             Button("Merge & Prevent Duplicates (Recommended)") {
@@ -44,10 +43,9 @@ struct ICloudBackupView: View {
         } message: { backup in
             Text("Backup from \(backup.formattedDate) contains \(backup.transactionsCount) transactions and \(backup.accountsCount) accounts. How would you like to restore?")
         }
-        .confirmationDialog(
+        .alert(
             "Replace All Current Data?",
-            isPresented: $showReplaceConfirmation,
-            titleVisibility: .visible
+            isPresented: $showReplaceConfirmation
         ) {
             Button("Yes, Replace Everything", role: .destructive) {
                 if let backup = selectedBackupForRestore {

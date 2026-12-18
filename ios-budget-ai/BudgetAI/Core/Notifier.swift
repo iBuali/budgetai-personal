@@ -2,9 +2,32 @@ import Foundation
 import UserNotifications
 
 enum Notifier {
+    private static let sentInsightsAlertsKey = "falak.notifications.sentInsightsAlerts.v1"
+    private static let foregroundDelegate = ForegroundNotificationDelegate()
+
+    final class ForegroundNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+        func userNotificationCenter(
+            _ center: UNUserNotificationCenter,
+            willPresent notification: UNNotification
+        ) async -> UNNotificationPresentationOptions {
+            [.banner, .list, .sound, .badge]
+        }
+    }
+
+    static func configureDelegate() {
+        UNUserNotificationCenter.current().delegate = foregroundDelegate
+    }
+
     @discardableResult
     static func requestAuthorization() async -> Bool {
         (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+    }
+
+    static func requestAuthorizationIfNeeded() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        if settings.authorizationStatus == .notDetermined {
+            _ = await requestAuthorization()
+        }
     }
 
     static func post(title: String, body: String, id: String) {
@@ -15,6 +38,55 @@ enum Notifier {
         let request = UNNotificationRequest(identifier: id, content: content,
                                             trigger: UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false))
         UNUserNotificationCenter.current().add(request)
+    }
+
+    /// Posts local notifications for new high/critical Insights & Alerts items when enabled in Settings.
+    /// Deduplicates by alert ID per calendar day so foreground refreshes never spam the user.
+    static func notifyInsightsAlertsIfNeeded(
+        _ alerts: [FinancialAlert],
+        now: Date = .now,
+        defaults: UserDefaults = .standard
+    ) async {
+        guard AppSettings.insightsAlerts else { return }
+        let eligible = alerts.filter { alert in
+            guard alert.priority == .critical || alert.priority == .high else { return false }
+            // Dedicated toggles handle wishlist price changes, bill due reminders, and budget thresholds.
+            switch alert.category {
+            case .wishlistOpportunity, .billDue, .budgetWarning:
+                return false
+            default:
+                return true
+            }
+        }
+        guard !eligible.isEmpty else { return }
+
+        let comps = Calendar.current.dateComponents([.year, .month, .day], from: now)
+        let dayKey = "\(comps.year ?? 0)-\(comps.month ?? 0)-\(comps.day ?? 0)"
+        var sentMap = (defaults.dictionary(forKey: sentInsightsAlertsKey) as? [String: String]) ?? [:]
+        var postedAny = false
+        var checkedAuth = false
+
+        // Keep map compact by pruning entries from previous days.
+        sentMap = sentMap.filter { $0.value == dayKey }
+
+        for alert in eligible {
+            guard sentMap[alert.id] != dayKey else { continue }
+            if !checkedAuth {
+                await requestAuthorizationIfNeeded()
+                checkedAuth = true
+            }
+            sentMap[alert.id] = dayKey
+            postedAny = true
+            post(
+                title: alert.title,
+                body: alert.explanation,
+                id: "insight-\(alert.id)-\(dayKey)"
+            )
+        }
+
+        if postedAny {
+            defaults.set(sentMap, forKey: sentInsightsAlertsKey)
+        }
     }
 
     /// One reminder per bill at 9:00 the day before it's due.
@@ -69,12 +141,13 @@ enum Notifier {
                     dueDates: $0.upcomingDueDates(count: 6)
                 )
             }
+        let enabled = AppSettings.paymentDueAlerts
         let code = AppSettings.currency
         Task {
             let requests = await center.pendingNotificationRequests()
             let old = requests.map(\.identifier).filter { $0.hasPrefix("cc-due-") }
             center.removePendingNotificationRequests(withIdentifiers: old)
-            guard !items.isEmpty else { return }
+            guard enabled, !items.isEmpty else { return }
             let cal = Calendar.current
             let now = Date()
             for item in items {

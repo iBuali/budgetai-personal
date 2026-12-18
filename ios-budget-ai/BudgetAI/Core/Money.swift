@@ -7,6 +7,9 @@ enum Keys {
     static let onboarded = "hasOnboarded"
     static let billReminders = "billReminders"
     static let budgetAlerts = "budgetAlerts"
+    static let paymentDueAlerts = "paymentDueAlerts"
+    static let wishlistAlerts = "wishlistAlerts"
+    static let insightsAlerts = "insightsAlerts"
     static let geminiModel = "geminiModel"
     static let cycleStartDay = "cycleStartDay"
     static let smsAutoApprove = "smsAutoApprove"
@@ -30,6 +33,9 @@ enum AppSettings {
     static var currency: String { UserDefaults.standard.string(forKey: Keys.currency) ?? "BHD" }
     static var billReminders: Bool { UserDefaults.standard.object(forKey: Keys.billReminders) as? Bool ?? true }
     static var budgetAlerts: Bool { UserDefaults.standard.object(forKey: Keys.budgetAlerts) as? Bool ?? true }
+    static var paymentDueAlerts: Bool { UserDefaults.standard.object(forKey: Keys.paymentDueAlerts) as? Bool ?? true }
+    static var wishlistAlerts: Bool { UserDefaults.standard.object(forKey: Keys.wishlistAlerts) as? Bool ?? true }
+    static var insightsAlerts: Bool { UserDefaults.standard.object(forKey: Keys.insightsAlerts) as? Bool ?? true }
     static var smsAutoApprove: Bool { UserDefaults.standard.object(forKey: Keys.smsAutoApprove) as? Bool ?? true }
     static var smsSyncBalance: Bool { UserDefaults.standard.object(forKey: Keys.smsSyncBalance) as? Bool ?? true }
     static var sharedExpenseIntelligenceEnabled: Bool { UserDefaults.standard.object(forKey: Keys.sharedExpenseIntelligenceEnabled) as? Bool ?? true }

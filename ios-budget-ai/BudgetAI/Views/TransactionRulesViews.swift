@@ -1714,7 +1714,7 @@ struct TransactionRulesListView: View {
         .sheet(item: $editingRule) { rule in
             TransactionRuleBuilderSheet(sourceTransaction: nil, existingRule: rule)
         }
-        .confirmationDialog("Delete all transaction rules?", isPresented: $confirmDeleteAll, titleVisibility: .visible) {
+        .alert("Delete all transaction rules?", isPresented: $confirmDeleteAll) {
             Button("Delete All Rules", role: .destructive) {
                 store.deleteAll()
             }

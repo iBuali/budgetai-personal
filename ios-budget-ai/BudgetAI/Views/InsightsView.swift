@@ -26,8 +26,8 @@ struct InsightsView: View {
     @AppStorage(Keys.timeMachineAccountIDs) private var timeMachineAccountIDsRaw = ""
 
     private struct SummaryBadges: Equatable {
-        var timeMachineBadge: String = "Forecast Ready"
-        var timeMachineSeverity: SimulationStatus = .safe
+        var timeMachineBadge: String = "Waiting for more data"
+        var timeMachineSeverity: SimulationStatus = .caution
         var wishlistBadge: String = "Add items"
         var wishlistHasReady: Bool = false
         var alertsBadge: String = "All clear"
@@ -82,8 +82,10 @@ struct InsightsView: View {
         badges = SummaryBadges(
             timeMachineBadge: previewProjection.hasSufficientData
                 ? "Cycle: \(Money.format(previewProjection.projectedEndBalance, currency))"
-                : "Forecast Ready",
-            timeMachineSeverity: previewProjection.primaryInsight.severity,
+                : "Waiting for more data",
+            timeMachineSeverity: previewProjection.hasSufficientData
+                ? previewProjection.primaryInsight.severity
+                : .caution,
             wishlistBadge: wishlistStore.items.isEmpty
                 ? "Add items"
                 : (readyWishlistCount > 0 ? "\(readyWishlistCount) ready to buy" : "\(wishlistStore.items.count) tracked"),
@@ -100,7 +102,7 @@ struct InsightsView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: 16) {
-                    Text("Understand your financial future, track goals, and act on smart alerts.")
+                    Text("Forecast your balance, track purchases, and act on alerts.")
                         .font(.subheadline)
                         .foregroundStyle(Theme.secondaryInk)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -110,7 +112,7 @@ struct InsightsView: View {
                     NavigationLink(value: InsightRoute.timeMachine) {
                         mainCard(
                             title: "FALAK Time Machine",
-                            subtitle: "Forecast your balance, explore upcoming events, and simulate Buy Now? or Saving Goals.",
+                            subtitle: "Balance forecast & what-if simulations.",
                             symbol: "clock.arrow.2.circlepath",
                             colors: [Color(hex: 0x1E3FAE), Color(hex: 0x6D4AE0)],
                             badgeText: badges.timeMachineBadge,
@@ -123,7 +125,7 @@ struct InsightsView: View {
                     NavigationLink(value: InsightRoute.wishlist) {
                         mainCard(
                             title: "Wishlist Intelligence",
-                            subtitle: "Track desired purchases, target prices, and the best financial time to buy.",
+                            subtitle: "Track prices & best time to buy.",
                             symbol: "heart.text.square.fill",
                             colors: [Color(hex: 0x0EA5A4), Color(hex: 0x22A565)],
                             badgeText: badges.wishlistBadge,
@@ -136,7 +138,7 @@ struct InsightsView: View {
                     NavigationLink(value: InsightRoute.alerts) {
                         mainCard(
                             title: "Insights & Alerts",
-                            subtitle: "Priority financial risks, budget warnings, bill reminders, and opportunities.",
+                            subtitle: "Risks, budgets, bills & smart reminders.",
                             symbol: "bell.badge.waveform.fill",
                             colors: [Color(hex: 0xF08A24), Color(hex: 0xEC4899)],
                             badgeText: badges.alertsBadge,
@@ -208,44 +210,64 @@ struct InsightsView: View {
         badgeText: String,
         badgeColor: Color
     ) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 14) {
                 Image(systemName: symbol)
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 52, height: 52)
+                    .frame(width: 50, height: 50)
                     .background(
                         LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing),
-                        in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                     )
+                    .shadow(color: (colors.first ?? Theme.cobalt).opacity(0.28), radius: 8, y: 4)
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(title)
                         .font(.headline)
                         .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
                     Text(subtitle)
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(2)
                         .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 0)
+
+                Spacer(minLength: 8)
+
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(Theme.secondaryInk.opacity(0.65))
             }
 
-            HStack {
-                Text(badgeText)
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(badgeColor.opacity(0.14), in: Capsule())
-                    .foregroundStyle(badgeColor)
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(badgeColor)
+                        .frame(width: 6, height: 6)
+                    Text(badgeText)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(badgeColor.opacity(0.14), in: Capsule())
+                .foregroundStyle(badgeColor)
+
                 Spacer()
+
+                Text("Open")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.secondaryInk)
             }
         }
-        .card()
+        .card(padding: 16)
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .stroke((colors.first ?? Theme.cobalt).opacity(0.20), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         .accessibilityElement(children: .combine)
     }
 }

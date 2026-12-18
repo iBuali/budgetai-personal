@@ -1032,9 +1032,9 @@ enum WishlistPriceMonitor {
                 if let drop = store.recordPriceDrop(itemID: item.id, newPrice: livePrice, at: now) {
                     dropCount += 1
                     anyChange = true
-                    if notifyOnDrop {
+                    if notifyOnDrop && AppSettings.wishlistAlerts {
                         let saved = Money.format(drop.oldPrice - drop.newPrice, currency)
-                        _ = await Notifier.requestAuthorization()
+                        await Notifier.requestAuthorizationIfNeeded()
                         Notifier.post(
                             title: "Price Dropped: \(drop.itemName)",
                             body: "Now \(Money.format(drop.newPrice, currency)) (down \(saved) from \(Money.format(drop.oldPrice, currency))).",
@@ -1045,9 +1045,9 @@ enum WishlistPriceMonitor {
             } else if livePrice > item.currentPrice + 0.005 {
                 if let inc = store.recordPriceIncrease(itemID: item.id, newPrice: livePrice, at: now) {
                     anyChange = true
-                    if notifyOnDrop {
+                    if notifyOnDrop && AppSettings.wishlistAlerts {
                         let diff = Money.format(inc.newPrice - inc.oldPrice, currency)
-                        _ = await Notifier.requestAuthorization()
+                        await Notifier.requestAuthorizationIfNeeded()
                         Notifier.post(
                             title: "Price Increased: \(inc.itemName)",
                             body: "Now \(Money.format(inc.newPrice, currency)) (up \(diff) from \(Money.format(inc.oldPrice, currency))).",
@@ -1099,9 +1099,9 @@ enum WishlistPriceMonitor {
                 if stateMap[key] != sig {
                     stateMap[key] = sig
                     newlyNotified += 1
-                    if notify {
+                    if notify && AppSettings.wishlistAlerts {
                         if !requestedAuth {
-                            _ = await Notifier.requestAuthorization()
+                            await Notifier.requestAuthorizationIfNeeded()
                             requestedAuth = true
                         }
                         Notifier.post(

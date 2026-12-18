@@ -15,6 +15,7 @@ struct BudgetAIApp: App {
     init() {
         UIScrollView.appearance().keyboardDismissMode = .onDrag
         DataStore.warmUp()
+        Notifier.configureDelegate()
     }
 
     var body: some Scene {

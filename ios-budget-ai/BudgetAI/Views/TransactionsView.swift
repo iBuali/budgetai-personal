@@ -1305,11 +1305,12 @@ struct TransactionDetailView: View {
             commitPendingEdits(silent: true)
             try? context.save()
         }
-        .confirmationDialog("Delete this transaction?", isPresented: $confirmDelete, titleVisibility: .visible) {
+        .alert("Delete this transaction?", isPresented: $confirmDelete) {
             Button("Delete", role: .destructive) {
                 Ledger.delete(tx, context: context)
                 dismiss()
             }
+            Button("Cancel", role: .cancel) { }
         }
         .sheet(isPresented: $showLocationPicker) {
             LocationPickerSheet(

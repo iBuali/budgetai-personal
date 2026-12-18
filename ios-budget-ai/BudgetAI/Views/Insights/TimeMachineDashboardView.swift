@@ -102,7 +102,6 @@ struct TimeMachineDashboardView: View {
         .canvasBackground()
         .navigationTitle("FALAK Time Machine")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
         .sheet(item: $selectedGroup) { group in
             ProjectionEventGroupSheet(
                 group: group,
@@ -665,66 +664,89 @@ struct TimeMachineDashboardView: View {
                 }
             }
 
-            if let pt = scrubbedPoint {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isSalaryStartPoint ? "Starting Balance" : (pt.isActual ? "Actual Balance" : "Committed"))
-                            .font(.caption2)
-                            .foregroundStyle(Theme.secondaryInk)
-                        Text(Money.format(pt.balance, currency))
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .foregroundStyle(pt.balance < 0 ? Theme.negative : Theme.ink)
-                            .lineLimit(1)
-                    }
-                    if !pt.isActual && p.hasVariableBand {
-                        Divider().frame(height: 24)
+            ZStack(alignment: .leading) {
+                if let pt = scrubbedPoint {
+                    HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Expected w/ spending")
+                            Text(isSalaryStartPoint ? "Starting Balance" : (pt.isActual ? "Actual Balance" : "Committed"))
                                 .font(.caption2)
                                 .foregroundStyle(Theme.secondaryInk)
-                            Text(Money.format(pt.expectedWithVariable, currency))
+                            Text(Money.format(pt.balance, currency))
                                 .font(.subheadline.weight(.bold).monospacedDigit())
-                                .foregroundStyle(pt.expectedWithVariable < 0 ? Theme.negative : Theme.cobalt)
+                                .foregroundStyle(pt.balance < 0 ? Theme.negative : Theme.ink)
                                 .lineLimit(1)
                         }
-                        if abs(pt.bandHigh - pt.bandLow) > 0.01 {
-                            Spacer(minLength: 4)
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text("Range")
+                        if !pt.isActual && p.hasVariableBand {
+                            Divider().frame(height: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Expected w/ spending")
                                     .font(.caption2)
                                     .foregroundStyle(Theme.secondaryInk)
-                                Text("\(Money.short(pt.bandLow))–\(Money.short(pt.bandHigh))")
-                                    .font(.caption.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(Theme.secondaryInk)
+                                Text(Money.format(pt.expectedWithVariable, currency))
+                                    .font(.subheadline.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(pt.expectedWithVariable < 0 ? Theme.negative : Theme.cobalt)
                                     .lineLimit(1)
                             }
+                            if abs(pt.bandHigh - pt.bandLow) > 0.01 {
+                                Spacer(minLength: 4)
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text("Range")
+                                        .font(.caption2)
+                                        .foregroundStyle(Theme.secondaryInk)
+                                    Text("\(Money.short(pt.bandLow))–\(Money.short(pt.bandHigh))")
+                                        .font(.caption.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(Theme.secondaryInk)
+                                        .lineLimit(1)
+                                }
+                            }
+                        } else {
+                            Spacer()
                         }
-                    } else {
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .background(Theme.track.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else if let hovered = hoveredPrimary {
+                    let eventNames = hoveredGroups
+                        .flatMap(\.events)
+                        .map(\.title)
+                    let displayName = eventNames.isEmpty ? hovered.title : eventNames.prefix(3).joined(separator: ", ")
+                    HStack(spacing: 6) {
+                        Image(systemName: hovered.symbol)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(eventColor(hovered.primaryKind))
+                        Text("\(displayName) · \(hovered.dateLabel)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.cobalt)
+                            .lineLimit(1)
                         Spacer()
                     }
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .background(Theme.track.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Current Balance")
+                                .font(.caption2)
+                                .foregroundStyle(Theme.secondaryInk)
+                            Text(Money.format(p.startingBalance, currency))
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .foregroundStyle(p.startingBalance < 0 ? Theme.negative : Theme.ink)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 6)
+                        Text(p.hasSufficientData ? "Drag chart to inspect" : "More history needed")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.secondaryInk)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .background(Theme.track.opacity(0.32), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Theme.track.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            } else if let hovered = hoveredPrimary {
-                let eventNames = hoveredGroups
-                    .flatMap(\.events)
-                    .map(\.title)
-                let displayName = eventNames.isEmpty ? hovered.title : eventNames.prefix(3).joined(separator: ", ")
-                HStack(spacing: 5) {
-                    Image(systemName: hovered.symbol)
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(eventColor(hovered.primaryKind))
-                    Text("\(displayName) · \(hovered.dateLabel)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.cobalt)
-                        .lineLimit(1)
-                }
-            } else {
-                Text("Drag across chart to inspect · Tap icon for obligations")
-                    .font(.caption)
-                    .foregroundStyle(Theme.secondaryInk)
             }
+            .frame(height: 50)
 
             if !hoveredGroups.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -784,15 +806,15 @@ struct TimeMachineDashboardView: View {
                 }
             }
 
-            if !p.hasSufficientData && p.startingBalance == 0 && p.events.isEmpty {
+            if !p.hasSufficientData {
                 VStack(spacing: 8) {
                     Image(systemName: "chart.xyaxis.line")
                         .font(.title2)
                         .foregroundStyle(Theme.secondaryInk)
-                    Text("Not enough financial data yet")
+                    Text("Waiting for more data")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(Theme.ink)
-                    Text("Add accounts, bills, or recent transactions to see your projected balance.")
+                    Text("Add at least 7 days of transactions, bills, or savings goals to see your projected balance.")
                         .font(.caption)
                         .foregroundStyle(Theme.secondaryInk)
                         .multilineTextAlignment(.center)
@@ -1583,7 +1605,6 @@ struct BuyNowSimulationView: View {
         .canvasBackground()
         .navigationTitle("Buy Now?")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
         .onAppear {
             guard !initialized else { return }
             initialized = true
@@ -1811,7 +1832,7 @@ struct SavingGoalSimulationView: View {
                             .background(Theme.cobalt, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .confirmationDialog("Create this savings goal?", isPresented: $showCreateConfirmation, titleVisibility: .visible) {
+                    .alert("Create this savings goal?", isPresented: $showCreateConfirmation) {
                         Button("Create Goal") {
                             let finalName = goalName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Savings Goal" : goalName.trimmingCharacters(in: .whitespacesAndNewlines)
                             let newGoal = SavingsGoal(
@@ -1828,6 +1849,7 @@ struct SavingGoalSimulationView: View {
                             appState.show("Created \(finalName) goal")
                             dismiss()
                         }
+                        Button("Cancel", role: .cancel) { }
                     } message: {
                         Text("Adds \(goalName.isEmpty ? "this goal" : goalName) with a \(Money.format(sim.requiredMonthlyContribution, currency))/mo plan to your Budgets tab.")
                     }
@@ -1847,7 +1869,6 @@ struct SavingGoalSimulationView: View {
         .canvasBackground()
         .navigationTitle("Saving Goal")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
         .task(id: "\(parsedTarget)-\(parsedSaved)-\(selectedPreset?.rawValue ?? "")-\(Int(customDate.timeIntervalSinceReferenceDate))") {
             aiAdvice = nil
             guard let sim = simulation, GeminiAccount.isConfigured else { return }

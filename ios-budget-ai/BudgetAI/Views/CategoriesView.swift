@@ -273,13 +273,15 @@ struct CategoryEditor: View {
                         .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
-            .confirmationDialog("Delete this category?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            .alert("Delete this category?", isPresented: $confirmDelete) {
                 Button("Delete", role: .destructive, action: delete)
+                Button("Cancel", role: .cancel) { }
             } message: {
                 Text("Its transactions will move to Other.")
             }
-            .confirmationDialog("Reset this category?", isPresented: $confirmReset, titleVisibility: .visible) {
+            .alert("Reset this category?", isPresented: $confirmReset) {
                 Button("Reset to original", role: .destructive, action: resetToDefault)
+                Button("Cancel", role: .cancel) { }
             } message: {
                 Text("This will restore the original name, emoji, color and settings.")
             }

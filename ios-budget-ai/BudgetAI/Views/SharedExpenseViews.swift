@@ -225,13 +225,14 @@ struct SharedExpenseTransactionSection: View {
                 .buttonStyle(.plain)
             }
             .padding(.vertical, 4)
-            .confirmationDialog("Reverse shared expense adjustment?", isPresented: $showReverseConfirm, titleVisibility: .visible) {
+            .alert("Reverse shared expense adjustment?", isPresented: $showReverseConfirm) {
                 Button("Reverse & Restore Budget", role: .destructive) {
                     if let id = reverseTargetID {
                         _ = SharedExpenseIntelligenceService.shared.reverseAdjustment(id: id)
                         appState.show("Shared adjustment reversed · Original budget restored")
                     }
                 }
+                Button("Cancel", role: .cancel) { }
             } message: {
                 Text("This restores the full expense amount to your personal budget and updates shared expense learning memory. Your original bank transaction is untouched.")
             }
@@ -582,11 +583,12 @@ struct SharedExpenseCenterView: View {
         .canvasBackground()
         .navigationTitle("Shared Expenses")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("Clear shared expense learning memory?", isPresented: $confirmClearMemory, titleVisibility: .visible) {
+        .alert("Clear shared expense learning memory?", isPresented: $confirmClearMemory) {
             Button("Clear Memory", role: .destructive) {
                 memoryStore.clearAll()
                 appState.show("Shared expense memory cleared")
             }
+            Button("Cancel", role: .cancel) { }
         } message: {
             Text("Transaction Rules and your bank transactions will remain untouched.")
         }

@@ -66,11 +66,12 @@ struct AdvisorChatView: View {
                 }
             }
         }
-        .confirmationDialog("Clear conversation?", isPresented: $confirmClear, titleVisibility: .visible) {
+        .alert("Clear conversation?", isPresented: $confirmClear) {
             Button("Clear", role: .destructive) {
                 for m in messages { context.delete(m) }
                 try? context.save()
             }
+            Button("Cancel", role: .cancel) { }
         }
     }
 

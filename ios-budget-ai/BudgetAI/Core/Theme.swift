@@ -44,9 +44,13 @@ struct CardModifier: ViewModifier {
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
         if #available(iOS 26.0, *) {
-            base.glassEffect(.regular, in: .rect(cornerRadius: Theme.cardRadius))
+            base
+                .glassEffect(.regular, in: .rect(cornerRadius: Theme.cardRadius))
+                .contentShape(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         } else {
-            base.background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            base
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         }
     }
 }

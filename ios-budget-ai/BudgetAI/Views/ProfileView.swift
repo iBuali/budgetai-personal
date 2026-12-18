@@ -12,6 +12,9 @@ struct ProfileView: View {
     @AppStorage(Keys.faceID) private var faceID = false
     @AppStorage(Keys.billReminders) private var billReminders = true
     @AppStorage(Keys.budgetAlerts) private var budgetAlerts = true
+    @AppStorage(Keys.paymentDueAlerts) private var paymentDueAlerts = true
+    @AppStorage(Keys.wishlistAlerts) private var wishlistAlerts = true
+    @AppStorage(Keys.insightsAlerts) private var insightsAlerts = true
     @AppStorage(Keys.onboarded) private var onboarded = true
     @AppStorage(Keys.cycleStartDay) private var cycleStartDay = 1
     @AppStorage(Keys.appearanceMode) private var appearanceModeRaw = AppAppearanceMode.automatic.rawValue
@@ -142,8 +145,11 @@ struct ProfileView: View {
                     Text("AI features run on your own Google Gemini account. Shared Expense Intelligence can be disabled anytime without changing your bank transactions or rules.")
                 }
 
-                Section("Security & notifications") {
+                Section("Security") {
                     Toggle(isOn: $faceID) { row("Face ID lock", "faceid", Theme.ink) }
+                }
+
+                Section("Notifications") {
                     Toggle(isOn: $billReminders) { row("Bill reminders", "bell.badge.fill", Theme.warning) }
                         .onChange(of: billReminders) { _, on in
                             if on { Task { _ = await Notifier.requestAuthorization() } }
@@ -152,6 +158,24 @@ struct ProfileView: View {
                     Toggle(isOn: $budgetAlerts) { row("Budget alerts", "exclamationmark.triangle.fill", Theme.negative) }
                         .onChange(of: budgetAlerts) { _, on in
                             if on { Task { _ = await Notifier.requestAuthorization() } }
+                        }
+                    Toggle(isOn: $paymentDueAlerts) { row("Payment due dates", "creditcard.fill", Theme.cobalt) }
+                        .onChange(of: paymentDueAlerts) { _, on in
+                            if on { Task { _ = await Notifier.requestAuthorization() } }
+                            Notifier.rescheduleCreditCards(accounts)
+                        }
+                    Toggle(isOn: $wishlistAlerts) { row("Wishlist price changes", "heart.circle.fill", Theme.positive) }
+                        .onChange(of: wishlistAlerts) { _, on in
+                            if on { Task { _ = await Notifier.requestAuthorization() } }
+                        }
+                    Toggle(isOn: $insightsAlerts) { row("Insights & alerts", "sparkles.rectangle.stack.fill", SpendCategory.shopping.color) }
+                        .onChange(of: insightsAlerts) { _, on in
+                            if on {
+                                Task {
+                                    _ = await Notifier.requestAuthorization()
+                                    appState.refreshAlerts(context: context)
+                                }
+                            }
                         }
                 }
 
@@ -186,17 +210,18 @@ struct ProfileView: View {
                 }
             }
             .onAppear { geminiOn = GeminiAccount.isConfigured }
-            .confirmationDialog("Replace your data with sample data?", isPresented: $confirmSample, titleVisibility: .visible) {
+            .alert("Replace your data with sample data?", isPresented: $confirmSample) {
                 Button("Load sample data", role: .destructive) {
                     Ledger.eraseAll(context: context)
                     SampleData.load(into: context)
                     Notifier.rescheduleBills((try? context.fetch(FetchDescriptor<Bill>())) ?? [])
                     appState.show("Sample data loaded")
                 }
+                Button("Cancel", role: .cancel) { }
             } message: {
                 Text("Your current accounts, transactions, budgets and bills will be erased.")
             }
-            .confirmationDialog("Erase all data?", isPresented: $confirmErase, titleVisibility: .visible) {
+            .alert("Erase all data?", isPresented: $confirmErase) {
                 Button("Erase everything", role: .destructive) {
                     Ledger.eraseAll(context: context)
                     UserDefaults.standard.removeObject(forKey: "aiFindingsCache")
@@ -207,6 +232,7 @@ struct ProfileView: View {
                     appState.tab = .home
                     onboarded = false
                 }
+                Button("Cancel", role: .cancel) { }
             } message: {
                 Text("This permanently deletes everything on this iPhone and can't be undone.")
             }

@@ -8,6 +8,7 @@ struct NetWorthView: View {
     @Environment(\.modelContext) private var context
     @Query(sort: \Account.createdAt) private var accounts: [Account]
     @Query(sort: \NetWorthSnapshot.day) private var snapshots: [NetWorthSnapshot]
+    @Query(sort: \MoneyTransaction.date) private var transactions: [MoneyTransaction]
     @AppStorage(Keys.currency) private var currency = "BHD"
     @AppStorage(Keys.netWorthChartExcludedAccounts) private var chartExcludedRaw = ""
     @State private var editing: Account?
@@ -24,6 +25,7 @@ struct NetWorthView: View {
             NetWorthChartSection(
                 accounts: accounts,
                 snapshots: snapshots,
+                transactions: transactions,
                 currentNetWorth: f.netWorth,
                 currency: currency,
                 chartExcludedRaw: $chartExcludedRaw,
@@ -620,33 +622,17 @@ private enum NetWorthChartSelection {
     }
 }
 
-private enum NetWorthChartMode: String, CaseIterable, Identifiable {
-    case breakdown = "Breakdown"
-    case trend = "Trend"
-    var id: String { rawValue }
-}
-
-private struct NetWorthChartItem: Identifiable {
-    let id: UUID
-    let name: String
-    let value: Double
-    let isLiability: Bool
-    let color: Color
-    let kindTitle: String
-}
-
 private struct NetWorthChartSection: View {
     let accounts: [Account]
     let snapshots: [NetWorthSnapshot]
+    let transactions: [MoneyTransaction]
     let currentNetWorth: Double
     let currency: String
     @Binding var chartExcludedRaw: String
     let onOpenPicker: () -> Void
 
-    @State private var chartMode: NetWorthChartMode = .breakdown
     @State private var range = 2
     @State private var selectedDate: Date?
-    @State private var selectedItemID: UUID?
 
     private let ranges = [(label: "3M", months: 3), (label: "6M", months: 6), (label: "1Y", months: 12), (label: "All", months: 1200)]
 
@@ -667,64 +653,130 @@ private struct NetWorthChartSection: View {
         chartAssets - chartLiabilities
     }
 
-    private var breakdownItems: [NetWorthChartItem] {
-        selectedAccounts.compactMap { acc in
-            let amt = acc.kind.isLiability ? acc.netWorthLiabilityAmount : max(0, acc.balance)
-            guard amt > 0.0005 else { return nil }
-            let col: Color = {
-                switch acc.kind {
-                case .bank: return Color(hex: 0x2563EB)
-                case .cash: return Color(hex: 0x16A34A)
-                case .investment: return Color(hex: 0x0EA5A4)
-                case .property: return Color(hex: 0x8B5CF6)
-                case .otherAsset: return Color(hex: 0x0891B2)
-                case .creditCard: return Color(hex: 0xDC2626)
-                case .loan: return Color(hex: 0xF08A24)
-                }
-            }()
-            return NetWorthChartItem(
-                id: acc.id,
-                name: acc.name,
-                value: amt,
-                isLiability: acc.kind.isLiability,
-                color: col,
-                kindTitle: acc.kind == .loan ? "Loan installment" : acc.kind.title
-            )
-        }
-        .sorted { $0.value > $1.value }
-    }
-
     private var trendPoints: [ChartPoint] {
-        let start = Calendar.current.date(byAdding: .month, value: -ranges[range].months, to: .now) ?? .distantPast
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: .now)
+        let endOfToday = cal.date(byAdding: .day, value: 1, to: today) ?? today.addingTimeInterval(86_400)
+        let isAllRange = range == ranges.count - 1
+        let rangeFloor = isAllRange
+            ? Date.distantPast
+            : (cal.date(byAdding: .month, value: -ranges[range].months, to: today) ?? .distantPast)
+
+        let activeIDs = Set(selectedAccounts.filter { $0.kind != .loan }.map(\.id))
+        let hasSelectedBank = selectedAccounts.contains { $0.kind == .bank }
+
+        func txEffect(_ tx: MoneyTransaction) -> Double {
+            if let toID = tx.toAccountID {
+                if tx.accountID == toID { return 0 }
+                var net = 0.0
+                if let src = tx.accountID, activeIDs.contains(src) { net -= tx.amount }
+                if activeIDs.contains(toID) { net += tx.amount }
+                return net
+            }
+            if let src = tx.accountID {
+                return activeIDs.contains(src) ? (tx.isIncome ? tx.amount : -tx.amount) : 0
+            }
+            return hasSelectedBank ? (tx.isIncome ? tx.amount : -tx.amount) : 0
+        }
+
+        // Reconstruct historical Net Worth directly from approved transactions (works immediately after backup restore)
+        let pastTxs = transactions.filter { !$0.isPending && $0.date < endOfToday && $0.date >= rangeFloor }
+        var dailyDeltas: [Date: Double] = [:]
+        var totalDelta = 0.0
+        var earliestTxDay: Date?
+        for tx in pastTxs {
+            let eff = txEffect(tx)
+            guard abs(eff) > 0.0001 else { continue }
+            let d = cal.startOfDay(for: tx.date)
+            dailyDeltas[d, default: 0] += eff
+            totalDelta += eff
+            if earliestTxDay == nil || d < earliestTxDay! {
+                earliestTxDay = d
+            }
+        }
+
+        if let firstTxDay = earliestTxDay, !dailyDeltas.isEmpty {
+            let chartStart = isAllRange ? firstTxDay : max(rangeFloor, firstTxDay)
+            let opening = chartNetWorth - totalDelta
+            var running = opening
+            var rawPoints: [ChartPoint] = []
+            // Include the pre-first-transaction anchor if it precedes today
+            if chartStart < today {
+                if let beforeDay = cal.date(byAdding: .day, value: -1, to: chartStart), beforeDay >= rangeFloor {
+                    rawPoints.append(ChartPoint(date: beforeDay, value: opening))
+                }
+            }
+            let sortedDays = dailyDeltas.keys.sorted()
+            for day in sortedDays {
+                running += dailyDeltas[day] ?? 0
+                rawPoints.append(ChartPoint(date: day, value: day == today ? chartNetWorth : running))
+            }
+            if rawPoints.last?.date != today {
+                rawPoints.append(ChartPoint(date: today, value: chartNetWorth))
+            }
+            if rawPoints.count >= 2 {
+                // Keep chart crisp and responsive by keeping endpoints + up to ~90 evenly spaced points
+                let maxCount = 90
+                if rawPoints.count > maxCount {
+                    var sampled: [ChartPoint] = []
+                    let step = Double(rawPoints.count - 1) / Double(maxCount - 1)
+                    for i in 0..<maxCount {
+                        let idx = min(rawPoints.count - 1, Int((Double(i) * step).rounded()))
+                        if sampled.last?.date != rawPoints[idx].date {
+                            sampled.append(rawPoints[idx])
+                        }
+                    }
+                    if sampled.last?.date != rawPoints.last?.date, let last = rawPoints.last {
+                        sampled.append(last)
+                    }
+                    return sampled
+                }
+                return rawPoints
+            }
+        }
+
+        // Fallback to saved NetWorthSnapshots if no transactions fall in the selected range
         let offset = chartNetWorth - currentNetWorth
-        return snapshots.filter { $0.day >= start }.map { ChartPoint(date: $0.day, value: $0.netWorth + offset) }
+        return snapshots.filter { $0.day >= rangeFloor }.map { ChartPoint(date: $0.day, value: $0.netWorth + offset) }
     }
 
     var body: some View {
         let pts = trendPoints
-        let change = (pts.last?.value ?? chartNetWorth) - (pts.first?.value ?? chartNetWorth)
-        let selectedPoint = selectedDate.flatMap { d in pts.min(by: { abs($0.date.timeIntervalSince(d)) < abs($1.date.timeIntervalSince(d)) }) }
-        let selectedItem = selectedItemID.flatMap { id in breakdownItems.first(where: { $0.id == id }) }
-        let totalMagnitude = chartAssets + chartLiabilities
+        let baseline = pts.first?.value ?? chartNetWorth
+        let latestValue = pts.last?.value ?? chartNetWorth
+        let change = latestValue - baseline
+        let pctChange: Double? = abs(baseline) > 1 ? (change / abs(baseline)) * 100 : nil
+        let isPositive = change >= -0.0005
+        let accentEnd: Color = isPositive ? Theme.positive : Theme.negative
+        let lineGradient = LinearGradient(
+            colors: [Theme.cobalt, accentEnd],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+        let selectedPoint = selectedDate.flatMap { d in
+            pts.min(by: { abs($0.date.timeIntervalSince(d)) < abs($1.date.timeIntervalSince(d)) })
+        }
+        let peakPoint = pts.max(by: { $0.value < $1.value })
+        let troughPoint = pts.min(by: { $0.value < $1.value })
+
+        let rawMin = pts.map(\.value).min() ?? chartNetWorth
+        let rawMax = pts.map(\.value).max() ?? chartNetWorth
+        let spread = rawMax - rawMin
+        let minPad = max(10.0, max(abs(rawMax), abs(rawMin)) * 0.06)
+        let yMin = spread < minPad ? rawMin - minPad * 0.55 : rawMin - spread * 0.12
+        let yMax = spread < minPad ? rawMax + minPad * 0.55 : rawMax + spread * 0.16
+
+        let displayValue = selectedPoint?.value ?? chartNetWorth
+        let displayDelta = selectedPoint.map { $0.value - baseline } ?? change
 
         Section {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        let heroLabel: String = {
-                            if chartMode == .trend, let p = selectedPoint {
-                                return p.date.formatted(date: .abbreviated, time: .omitted)
-                            }
-                            if chartMode == .breakdown, let item = selectedItem {
-                                return "\(item.name) · \(item.kindTitle)"
-                            }
-                            return selectedAccounts.count == accounts.count ? "Net worth" : "Chart net worth"
-                        }()
-                        Text(heroLabel)
-                            .font(.subheadline)
-                            .foregroundStyle(Theme.secondaryInk)
-                            .lineLimit(1)
-                    }
+                    Text(selectedPoint.map { $0.date.formatted(date: .abbreviated, time: .omitted) }
+                         ?? (selectedAccounts.count == accounts.count ? "Net worth" : "Chart net worth"))
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
                     Spacer()
                     Button(action: onOpenPicker) {
                         HStack(spacing: 5) {
@@ -742,161 +794,205 @@ private struct NetWorthChartSection: View {
                     .accessibilityLabel("Choose chart accounts")
                 }
 
-                let heroValue: Double = {
-                    if chartMode == .trend, let p = selectedPoint { return p.value }
-                    if chartMode == .breakdown, let item = selectedItem { return item.isLiability ? -item.value : item.value }
-                    return chartNetWorth
-                }()
-                Text(Money.format(heroValue, currency))
-                    .font(.system(size: 34, weight: .bold).monospacedDigit())
-                    .foregroundStyle(heroValue < 0 ? Theme.negative : Theme.ink)
-                    .minimumScaleFactor(0.6).lineLimit(1)
-                    .animatedNumber(heroValue)
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(Money.format(displayValue, currency))
+                        .font(.system(size: 32, weight: .bold).monospacedDigit())
+                        .foregroundStyle(displayValue < 0 ? Theme.negative : Theme.ink)
+                        .minimumScaleFactor(0.6)
+                        .lineLimit(1)
+                        .animatedNumber(displayValue)
+                    Spacer(minLength: 4)
+                    if pts.count >= 2 {
+                        let deltaColor: Color = displayDelta >= -0.0005 ? Theme.positive : Theme.negative
+                        HStack(spacing: 4) {
+                            Image(systemName: displayDelta >= -0.0005 ? "arrow.up.right" : "arrow.down.right")
+                                .font(.caption2.weight(.bold))
+                            Text(pctChange.map { String(format: "%+.1f%%", selectedPoint == nil ? $0 : (abs(baseline) > 1 ? (displayDelta / abs(baseline)) * 100 : 0)) }
+                                 ?? Money.format(displayDelta, currency, signed: true))
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(deltaColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(deltaColor)
+                    }
+                }
 
-                HStack(spacing: 12) {
-                    HStack(spacing: 5) {
-                        Circle().fill(Theme.positive).frame(width: 7, height: 7)
+                // Compact single-line Assets / Liabilities / Period delta summary
+                HStack(spacing: 10) {
+                    HStack(spacing: 4) {
+                        Circle().fill(Theme.positive).frame(width: 6, height: 6)
                         Text(Money.format(chartAssets, currency))
                             .font(.caption.weight(.semibold).monospacedDigit())
                             .foregroundStyle(Theme.positive)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
-                    HStack(spacing: 5) {
-                        Circle().fill(Theme.negative).frame(width: 7, height: 7)
+                    HStack(spacing: 4) {
+                        Circle().fill(Theme.negative).frame(width: 6, height: 6)
                         Text(Money.format(-chartLiabilities, currency))
                             .font(.caption.weight(.semibold).monospacedDigit())
                             .foregroundStyle(Theme.negative)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
-                    Spacer()
-                    if chartMode == .trend {
-                        Text("\(Money.format(change, currency, signed: true)) · \(ranges[range].label)")
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(change >= 0 ? Theme.positive : Theme.negative)
-                    }
+                    Spacer(minLength: 4)
+                    Text("\(Money.format(displayDelta, currency, signed: true)) · \(ranges[range].label)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
 
-                Picker("Chart mode", selection: $chartMode) {
-                    ForEach(NetWorthChartMode.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
+                // Signature Horizon Glow Trend Graph
+                Chart(pts) { p in
+                    // Period baseline reference rule
+                    if pts.count >= 2 {
+                        RuleMark(y: .value("Start", baseline))
+                            .foregroundStyle(Theme.secondaryInk.opacity(0.28))
+                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    }
 
-                if chartMode == .breakdown {
-                    if breakdownItems.isEmpty {
+                    // Soft vertical horizon glow clipped inside plot bounds
+                    let fillCeiling = max(yMin, min(yMax, p.value))
+                    AreaMark(
+                        x: .value("Date", p.date),
+                        yStart: .value("Floor", yMin),
+                        yEnd: .value("Net worth", fillCeiling)
+                    )
+                    .interpolationMethod(.monotone)
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [
+                                accentEnd.opacity(0.26),
+                                Theme.cobalt.opacity(0.10),
+                                Color.clear
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                    // Gradient trend line
+                    LineMark(
+                        x: .value("Date", p.date),
+                        y: .value("Net worth", p.value)
+                    )
+                    .interpolationMethod(.monotone)
+                    .foregroundStyle(lineGradient)
+                    .lineStyle(StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round))
+
+                    // Subtle High / Low markers when curve has visible variance
+                    if pts.count >= 3, spread > max(1.0, abs(baseline) * 0.02) {
+                        if let high = peakPoint, high.date == p.date {
+                            PointMark(x: .value("Date", p.date), y: .value("Net worth", p.value))
+                                .symbolSize(26)
+                                .foregroundStyle(Theme.positive)
+                        }
+                        if let low = troughPoint, low.date == p.date, low.date != peakPoint?.date {
+                            PointMark(x: .value("Date", p.date), y: .value("Net worth", p.value))
+                                .symbolSize(26)
+                                .foregroundStyle(Theme.negative)
+                        }
+                    }
+
+                    // Glowing live anchor dot at latest point
+                    if selectedPoint == nil, let last = pts.last, last.date == p.date {
+                        PointMark(x: .value("Date", p.date), y: .value("Net worth", p.value))
+                            .symbolSize(110)
+                            .foregroundStyle(accentEnd.opacity(0.24))
+                        PointMark(x: .value("Date", p.date), y: .value("Net worth", p.value))
+                            .symbolSize(34)
+                            .foregroundStyle(accentEnd)
+                    }
+
+                    // Interactive scrub marker
+                    if let selectedPoint, selectedPoint.date == p.date {
+                        RuleMark(x: .value("Date", p.date))
+                            .foregroundStyle(Theme.ink.opacity(0.28))
+                            .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
+                        PointMark(x: .value("Date", p.date), y: .value("Net worth", p.value))
+                            .symbolSize(130)
+                            .foregroundStyle(accentEnd.opacity(0.25))
+                        PointMark(x: .value("Date", p.date), y: .value("Net worth", p.value))
+                            .symbolSize(46)
+                            .foregroundStyle(Theme.ink)
+                    }
+                }
+                .chartXSelection(value: $selectedDate)
+                .chartYScale(domain: yMin...yMax)
+                .chartXAxis {
+                    AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                        AxisValueLabel {
+                            if let d = value.as(Date.self) {
+                                Text(d.formatted(.dateTime.day().month(.abbreviated)))
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.secondaryInk)
+                            }
+                        }
+                    }
+                }
+                .chartYAxis {
+                    AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { v in
+                        AxisGridLine().foregroundStyle(Theme.track.opacity(0.65))
+                        AxisValueLabel {
+                            if let d = v.as(Double.self) {
+                                Text(Money.short(d))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(Theme.secondaryInk)
+                            }
+                        }
+                    }
+                }
+                .chartPlotStyle { plot in
+                    plot.clipped()
+                }
+                .frame(height: 195)
+                .clipped()
+                .padding(.top, 2)
+                .overlay {
+                    if pts.count < 2 {
                         VStack(spacing: 6) {
-                            Image(systemName: "chart.bar.xaxis")
-                                .font(.title2)
-                                .foregroundStyle(Theme.secondaryInk.opacity(0.6))
-                            Text(selectedAccounts.isEmpty ? "No accounts selected for chart" : "No balances to chart")
+                            Image(systemName: "chart.line.uptrend.xyaxis")
+                                .font(.title3)
+                                .foregroundStyle(Theme.secondaryInk.opacity(0.7))
+                            Text("History builds up as you use the app")
                                 .font(.footnote)
                                 .foregroundStyle(Theme.secondaryInk)
                         }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 150)
-                    } else {
-                        // Assets vs Liabilities proportion bar
-                        if totalMagnitude > 0 {
-                            GeometryReader { geo in
-                                let assetRatio = min(1, max(0, chartAssets / totalMagnitude))
-                                HStack(spacing: 3) {
-                                    if chartAssets > 0 {
-                                        Capsule()
-                                            .fill(Theme.positive)
-                                            .frame(width: max(8, (geo.size.width - (chartLiabilities > 0 ? 3 : 0)) * assetRatio))
-                                    }
-                                    if chartLiabilities > 0 {
-                                        Capsule()
-                                            .fill(Theme.negative)
-                                    }
-                                }
-                            }
-                            .frame(height: 8)
-                            .padding(.top, 2)
-                        }
-
-                        Chart(breakdownItems) { item in
-                            BarMark(
-                                x: .value("Amount", item.value),
-                                y: .value("Account", item.name)
-                            )
-                            .foregroundStyle(item.color.opacity(selectedItemID == nil || selectedItemID == item.id ? 0.92 : 0.32))
-                            .cornerRadius(6)
-                            .annotation(position: .trailing, alignment: .center, spacing: 6) {
-                                Text(Money.short(item.isLiability ? -item.value : item.value))
-                                    .font(.caption2.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(item.isLiability ? Theme.negative : Theme.secondaryInk)
-                            }
-                        }
-                        .chartXAxis(.hidden)
-                        .chartYAxis {
-                            AxisMarks(position: .leading) { _ in
-                                AxisValueLabel()
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(Theme.ink)
-                            }
-                        }
-                        .frame(height: CGFloat(max(120, min(breakdownItems.count, 8) * 34)))
-                        .padding(.trailing, 32)
-                        .padding(.top, 4)
-
-                        // Interactive quick-select chips
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(breakdownItems) { item in
-                                    let isSelected = selectedItemID == item.id
-                                    Button {
-                                        withAnimation(.snappy(duration: 0.2)) {
-                                            selectedItemID = isSelected ? nil : item.id
-                                        }
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Circle().fill(item.color).frame(width: 7, height: 7)
-                                            Text(item.name).lineLimit(1)
-                                        }
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(isSelected ? .white : Theme.ink)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 5)
-                                        .background(isSelected ? item.color : Theme.track.opacity(0.7), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
                     }
-                } else {
-                    Chart(pts) { p in
-                        AreaMark(x: .value("Date", p.date), y: .value("Net worth", p.value))
-                            .interpolationMethod(.catmullRom)
-                            .foregroundStyle(LinearGradient(colors: [Theme.cobalt.opacity(0.22), Theme.cobalt.opacity(0.01)], startPoint: .top, endPoint: .bottom))
-                        LineMark(x: .value("Date", p.date), y: .value("Net worth", p.value))
-                            .interpolationMethod(.catmullRom)
-                            .foregroundStyle(Theme.cobalt)
-                            .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                        if let selectedPoint, selectedPoint.date == p.date {
-                            RuleMark(x: .value("Date", p.date)).foregroundStyle(Theme.ink.opacity(0.2))
-                            PointMark(x: .value("Date", p.date), y: .value("Net worth", p.value)).foregroundStyle(Theme.cobalt)
-                        }
-                    }
-                    .chartXSelection(value: $selectedDate)
-                    .chartYScale(domain: .automatic(includesZero: false))
-                    .chartYAxis {
-                        AxisMarks(position: .trailing) { v in
-                            AxisGridLine().foregroundStyle(Theme.track)
-                            AxisValueLabel { if let d = v.as(Double.self) { Text(Money.short(d)) } }
-                        }
-                    }
-                    .frame(height: 180)
-                    .padding(.top, 4)
-                    .overlay {
-                        if pts.count < 2 {
-                            Text("History builds up as you use the app").font(.footnote).foregroundStyle(Theme.secondaryInk)
-                        }
-                    }
-                    Picker("Range", selection: $range) {
-                        ForEach(ranges.indices, id: \.self) { Text(ranges[$0].label).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.top, 2)
                 }
+
+                // Sleek pill timeframe selector
+                HStack(spacing: 6) {
+                    ForEach(ranges.indices, id: \.self) { idx in
+                        let isSelected = range == idx
+                        Button {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                range = idx
+                                selectedDate = nil
+                            }
+                        } label: {
+                            Text(ranges[idx].label)
+                                .font(.caption.weight(isSelected ? .bold : .medium))
+                                .foregroundStyle(isSelected ? .white : Theme.secondaryInk)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(
+                                    Group {
+                                        if isSelected {
+                                            Capsule().fill(lineGradient)
+                                        } else {
+                                            Capsule().fill(Theme.track.opacity(0.55))
+                                        }
+                                    }
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 2)
             }
             .padding(.vertical, 6)
         }

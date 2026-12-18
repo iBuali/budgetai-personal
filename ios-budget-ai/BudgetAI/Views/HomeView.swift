@@ -275,7 +275,7 @@ struct HomeView: View {
             .sheet(isPresented: $showStatementImport) {
                 StatementImportSheet()
             }
-            .confirmationDialog("Mark \(billToPay?.name ?? "bill") as paid?", isPresented: Binding(get: { billToPay != nil }, set: { if !$0 { billToPay = nil } }), titleVisibility: .visible) {
+            .alert("Mark \(billToPay?.name ?? "bill") as paid?", isPresented: Binding(get: { billToPay != nil }, set: { if !$0 { billToPay = nil } })) {
                 Button("Paid \(Money.format(billToPay?.amount ?? 0, currency))") {
                     if let bill = billToPay {
                         Ledger.payBill(bill, accountID: Ledger.defaultAccountID(context: context), context: context)
@@ -284,6 +284,7 @@ struct HomeView: View {
                     }
                     billToPay = nil
                 }
+                Button("Cancel", role: .cancel) { billToPay = nil }
             }
         }
     }

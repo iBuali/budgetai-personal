@@ -26,67 +26,48 @@ final class AppState {
         hasUnreadAlerts = false
     }
 
+    func markAllAlertsRead(_ alerts: [FinancialAlert]) {
+        FinancialAlertStateStore.shared.markAllRead(alerts)
+        hasUnreadAlerts = false
+    }
+
     @MainActor
     func refreshAlerts(context: ModelContext) {
-        var parts: [String] = []
-        let cal = Calendar.current
-        let soon = cal.date(byAdding: .day, value: 7, to: .now) ?? .now
-
         let bills = (try? context.fetch(FetchDescriptor<Bill>())) ?? []
-        for bill in bills where !bill.isPaidForCurrentCycle() && bill.nextDueDate <= soon {
-            parts.append("bill-\(bill.id.uuidString)")
-        }
-
-        let reviewCount = (try? context.fetchCount(FetchDescriptor<MoneyTransaction>(predicate: #Predicate {
-            $0.isPending || $0.isPossibleDuplicate
-        }))) ?? 0
-        if reviewCount > 0 { parts.append("review-\(reviewCount)") }
-
         let budgets = (try? context.fetch(FetchDescriptor<Budget>())) ?? []
-        if !budgets.isEmpty {
-            let interval = Cycle.interval(containing: .now)
-            let start = interval.start, end = interval.end
-            let cycleTxs = (try? context.fetch(FetchDescriptor<MoneyTransaction>(predicate: #Predicate {
-                $0.date >= start && $0.date < end && !$0.isPending
-            }))) ?? []
-            var spentByCategory: [String: Double] = [:]
-            for tx in cycleTxs where tx.isSpending {
-                spentByCategory[tx.categoryRaw, default: 0] += tx.amount
-            }
-            for b in budgets where b.limit > 0 {
-                let spent = b.categories.reduce(0) { $0 + (spentByCategory[$1.rawValue] ?? 0) }
-                let pct = Int((spent / b.limit) * 100)
-                if pct >= 80 { parts.append("budget-\(b.id.uuidString)-\(pct)") }
-            }
-        }
-
         let accounts = (try? context.fetch(FetchDescriptor<Account>())) ?? []
-        for acc in accounts where acc.kind.isLiability && acc.balance > 0 && acc.paymentDueReminder {
-            let days = acc.daysUntilDue()
-            if days <= 5 {
-                parts.append("card-\(acc.id.uuidString)-\(days)")
+        let txs = (try? context.fetch(FetchDescriptor<MoneyTransaction>())) ?? []
+        let gls = (try? context.fetch(FetchDescriptor<SavingsGoal>())) ?? []
+
+        let fullFinance = Finance(transactions: txs, accounts: accounts, budgets: budgets, goals: gls, bills: bills)
+        let cur = AppSettings.currency
+        let selectedAssets = FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts)
+        let scopedFinance = !selectedAssets.isEmpty
+            ? FinancialProjectionEngine.scopedFinance(for: selectedAssets, transactions: txs, accounts: accounts, budgets: budgets, goals: gls, bills: bills)
+            : fullFinance
+        let visaTxs = !selectedAssets.isEmpty
+            ? FinancialProjectionEngine.scopedVisaTransactions(for: selectedAssets, transactions: txs, accounts: accounts)
+            : []
+        let projection = FinancialProjectionEngine.project(finance: scopedFinance, period: .oneMonth, currency: cur, visaTransactions: visaTxs)
+        let stateStore = FinancialAlertStateStore.shared
+        let activeAlerts = FinancialAlertsEngine.generate(
+            finance: fullFinance,
+            projection: projection,
+            wishlistItems: WishlistStore.shared.items,
+            currency: cur
+        ).filter { !stateStore.isDismissed($0.id) }
+
+        hasUnreadAlerts = activeAlerts.contains { !stateStore.isRead($0.id) }
+
+        if AppSettings.insightsAlerts {
+            Task { @MainActor in
+                await Notifier.notifyInsightsAlertsIfNeeded(activeAlerts)
             }
         }
-
-        let activeDrops = (WishlistStore.shared.priceDropEvents + WishlistStore.shared.priceIncreaseEvents).filter {
-            !FinancialAlertStateStore.shared.isDismissed($0.id) &&
-            !FinancialAlertStateStore.shared.isRead($0.id)
-        }
-        for drop in activeDrops {
-            parts.append("wishlist-change-\(drop.id)")
-        }
-
-        let sig = parts.joined(separator: "|")
-        hasUnreadAlerts = !sig.isEmpty && sig != notificationsReadSignature
 
         if !WishlistStore.shared.items.isEmpty {
-            let txs = (try? context.fetch(FetchDescriptor<MoneyTransaction>())) ?? []
-            let gls = (try? context.fetch(FetchDescriptor<SavingsGoal>())) ?? []
-            let buds = budgets
-            let f = Finance(transactions: txs, accounts: accounts, budgets: buds, goals: gls, bills: bills)
-            let cur = AppSettings.currency
             Task { @MainActor in
-                _ = await WishlistPriceMonitor.checkSafeToSpendNotifications(finance: f, currency: cur)
+                _ = await WishlistPriceMonitor.checkSafeToSpendNotifications(finance: fullFinance, currency: cur)
             }
         }
     }
@@ -163,6 +144,9 @@ struct RootView: View {
                 Ledger.recordSnapshot(context: context)
                 Ledger.refreshCardReminders(context: context)
                 ICloudBackupService.shared.performAutoBackupIfDue(context: context)
+                if AppSettings.billReminders || AppSettings.budgetAlerts || AppSettings.paymentDueAlerts || AppSettings.wishlistAlerts || AppSettings.insightsAlerts {
+                    await Notifier.requestAuthorizationIfNeeded()
+                }
                 await WishlistPriceMonitor.checkDailyPricesIfNeeded(currency: AppSettings.currency)
                 appState.refreshAlerts(context: context)
             }
@@ -352,6 +336,12 @@ struct MainTabs: View {
             if !shown {
                 appState.refreshAlerts(context: context)
             }
+        }
+        .onChange(of: FinancialAlertStateStore.shared.readIDs) { _, _ in
+            appState.refreshAlerts(context: context)
+        }
+        .onChange(of: FinancialAlertStateStore.shared.dismissedIDs) { _, _ in
+            appState.refreshAlerts(context: context)
         }
         .sheet(isPresented: $state.showSettings) { ProfileView() }
         .sheet(item: $drawerDestination) { dest in
@@ -748,130 +738,88 @@ private struct SideMenuDrawer: View {
     }
 }
 
-private struct NotificationCardItem: Identifiable {
-    let id: String
-    let title: String
-    let subtitle: String
-    let timeText: String
-    let action: () -> Void
-}
-
 private struct NotificationsPopoverCard: View {
     @Environment(AppState.self) private var appState
     @Query(sort: \Bill.nextDueDate) private var bills: [Bill]
     @Query(sort: \MoneyTransaction.date, order: .reverse) private var transactions: [MoneyTransaction]
     @Query(sort: \Budget.createdAt) private var budgets: [Budget]
     @Query(sort: \Account.createdAt) private var accounts: [Account]
+    @Query(sort: \SavingsGoal.targetDate) private var goals: [SavingsGoal]
     @AppStorage(Keys.currency) private var currency = "BHD"
+
+    private let stateStore = FinancialAlertStateStore.shared
 
     let onOpenDestination: (DrawerDestination) -> Void
     let onClose: () -> Void
 
-    private var notificationItems: [NotificationCardItem] {
-        var list: [NotificationCardItem] = []
-        let cal = Calendar.current
-        let todayStart = cal.startOfDay(for: .now)
-        let soon = cal.date(byAdding: .day, value: 7, to: .now) ?? .now
-
-        for bill in bills where !bill.isPaidForCurrentCycle() && bill.nextDueDate <= soon {
-            let days = cal.dateComponents([.day], from: todayStart, to: cal.startOfDay(for: bill.nextDueDate)).day ?? 0
-            let dueTitle: String = {
-                if days < 0 { return "\(bill.name) is overdue" }
-                if days == 0 { return "\(bill.name) due today" }
-                if days == 1 { return "\(bill.name) due tomorrow" }
-                return "\(bill.name) due in \(days) days"
-            }()
-            let timeLabel = days < 0 ? "\(-days)d ago" : (days == 0 ? "Today" : "In \(days)d")
-            list.append(NotificationCardItem(
-                id: "bill-\(bill.id.uuidString)",
-                title: dueTitle,
-                subtitle: "\(Money.format(bill.amount, currency)) scheduled",
-                timeText: timeLabel,
-                action: { onOpenDestination(.bills) }
-            ))
-        }
-
-        let reviewTxs = transactions.filter { $0.isPending || $0.isPossibleDuplicate }
-        if !reviewTxs.isEmpty {
-            let latest = reviewTxs.first?.date ?? .now
-            let hours = max(1, cal.dateComponents([.hour], from: latest, to: .now).hour ?? 1)
-            let timeLabel = hours < 24 ? "\(hours)h ago" : "\(hours / 24)d ago"
-            list.append(NotificationCardItem(
-                id: "review-\(reviewTxs.count)",
-                title: "\(reviewTxs.count) transaction\(reviewTxs.count == 1 ? "" : "s") to approve",
-                subtitle: "Tap Review in Transactions to confirm",
-                timeText: timeLabel,
-                action: {
-                    onClose()
-                    appState.openTransactions(filter: .review)
-                }
-            ))
-        }
-
-        let f = Finance(transactions: transactions, accounts: accounts, budgets: budgets, bills: bills)
-        let interval = f.monthInterval(.now)
-        for budget in budgets where budget.limit > 0 {
-            let spent = f.spent(for: budget, in: interval)
-            let pct = Int((spent / budget.limit) * 100)
-            if pct >= 80 {
-                list.append(NotificationCardItem(
-                    id: "budget-\(budget.id.uuidString)-\(pct)",
-                    title: "\(budget.name) at \(pct)%",
-                    subtitle: "\(Money.format(spent, currency)) of \(Money.format(budget.limit, currency)) monthly budget used",
-                    timeText: "This month",
-                    action: {
-                        onClose()
-                        appState.tab = .budgets
-                    }
-                ))
-            }
-        }
-
-        for acc in accounts where acc.kind.isLiability && acc.balance > 0 && acc.paymentDueReminder {
-            let days = acc.daysUntilDue()
-            if days <= 5 {
-                let dueStr = acc.nextUpcomingDueDate().formatted(.dateTime.day().month(.abbreviated))
-                list.append(NotificationCardItem(
-                    id: "card-\(acc.id.uuidString)-\(days)",
-                    title: "\(acc.name) payment due",
-                    subtitle: "Due \(dueStr) · \(Money.format(acc.balance, currency))",
-                    timeText: days <= 0 ? "Today" : "In \(days)d",
-                    action: {
-                        onClose()
-                        appState.tab = .accounts
-                    }
-                ))
-            }
-        }
-
-        return list
+    private var activeAlerts: [FinancialAlert] {
+        let fullFinance = Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
+        let selectedAssets = FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts)
+        let scopedFinance = !selectedAssets.isEmpty
+            ? FinancialProjectionEngine.scopedFinance(for: selectedAssets, transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
+            : fullFinance
+        let visaTxs = !selectedAssets.isEmpty
+            ? FinancialProjectionEngine.scopedVisaTransactions(for: selectedAssets, transactions: transactions, accounts: accounts)
+            : []
+        let projection = FinancialProjectionEngine.project(finance: scopedFinance, period: .oneMonth, currency: currency, visaTransactions: visaTxs)
+        return FinancialAlertsEngine.generate(
+            finance: fullFinance,
+            projection: projection,
+            wishlistItems: WishlistStore.shared.items,
+            currency: currency
+        ).filter { !stateStore.isDismissed($0.id) }
     }
 
-    private var alertSignature: String {
-        notificationItems.map(\.id).joined(separator: "|")
+    private func handleAlertAction(_ action: FinancialAlertAction) {
+        switch action {
+        case .openTimeMachine, .openBuyNow, .openWishlist:
+            onClose()
+            appState.tab = .insights
+        case .openBills:
+            onOpenDestination(.bills)
+        case .openBudgets:
+            onClose()
+            appState.tab = .budgets
+        case .openTransactions:
+            onClose()
+            appState.openTransactions(filter: .all)
+        case .openAccounts:
+            onClose()
+            appState.tab = .accounts
+        }
+    }
+
+    private func priorityColor(_ priority: FinancialAlertPriority) -> Color {
+        switch priority {
+        case .critical: return Theme.negative
+        case .high: return Theme.warning
+        case .medium: return Theme.cobalt
+        case .low: return Theme.positive
+        }
     }
 
     var body: some View {
-        let items = notificationItems
+        let alerts = activeAlerts
+        let hasUnread = alerts.contains { !stateStore.isRead($0.id) }
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Notifications")
                     .font(.headline.weight(.bold))
                     .foregroundStyle(Theme.ink)
                 Spacer()
-                if !items.isEmpty {
+                if hasUnread {
                     Button("Mark all read") {
-                        appState.markNotificationsRead(signature: alertSignature)
+                        appState.markAllAlertsRead(alerts)
                         onClose()
                     }
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(Theme.ink)
+                    .foregroundStyle(Theme.cobalt)
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 4)
 
-            if items.isEmpty {
+            if alerts.isEmpty {
                 HStack(spacing: 10) {
                     Image(systemName: "bell.badge")
                         .foregroundStyle(Theme.secondaryInk)
@@ -885,27 +833,38 @@ private struct NotificationsPopoverCard: View {
             } else {
                 ScrollView {
                     VStack(spacing: 10) {
-                        ForEach(items) { item in
-                            Button(action: item.action) {
+                        ForEach(alerts) { alert in
+                            let isRead = stateStore.isRead(alert.id)
+                            let tint = priorityColor(alert.priority)
+                            Button {
+                                stateStore.markRead(alert)
+                                appState.hasUnreadAlerts = alerts.contains { $0.id != alert.id && !stateStore.isRead($0.id) }
+                                handleAlertAction(alert.action)
+                            } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                        Text(item.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(Theme.ink)
+                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                        if !isRead {
+                                            Circle()
+                                                .fill(tint)
+                                                .frame(width: 7, height: 7)
+                                        }
+                                        Text(alert.title)
+                                            .font(.subheadline.weight(isRead ? .medium : .semibold))
+                                            .foregroundStyle(isRead ? Theme.secondaryInk : Theme.ink)
                                             .lineLimit(1)
                                         Spacer()
-                                        Text(item.timeText)
+                                        Text(alert.timeframe)
                                             .font(.caption)
                                             .foregroundStyle(Theme.secondaryInk)
                                     }
-                                    Text(item.subtitle)
+                                    Text(alert.explanation)
                                         .font(.caption)
                                         .foregroundStyle(Theme.secondaryInk)
                                         .lineLimit(2)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(14)
-                                .background(Theme.track.opacity(0.65), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .background(Theme.track.opacity(isRead ? 0.35 : 0.65), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                             }
                             .buttonStyle(.plain)
                         }

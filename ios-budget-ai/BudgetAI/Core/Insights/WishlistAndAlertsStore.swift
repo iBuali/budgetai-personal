@@ -423,6 +423,15 @@ final class FinancialAlertStateStore {
         save()
     }
 
+    func markAllRead(_ alerts: [FinancialAlert]) {
+        guard !alerts.isEmpty else { return }
+        for alert in alerts {
+            readIDs.insert(alert.id)
+            archiveIfNeeded(alert)
+        }
+        save()
+    }
+
     func dismiss(_ alert: FinancialAlert) {
         dismissedIDs.insert(alert.id)
         readIDs.insert(alert.id)

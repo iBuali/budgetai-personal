@@ -110,7 +110,6 @@ struct WishlistDashboardView: View {
         }
         .navigationTitle("Wishlist Intelligence")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
         .toolbar {
             if !sortedItems.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -260,7 +259,9 @@ struct WishlistDashboardView: View {
             var parts: [String] = []
             if newDrops > 0 { parts.append("\(newDrops) price drop\(newDrops == 1 ? "" : "s")") }
             if newIncreases > 0 { parts.append("\(newIncreases) price increase\(newIncreases == 1 ? "" : "s")") }
-            priceCheckStatus = "Detected " + parts.joined(separator: " and ") + " and sent notifications."
+            priceCheckStatus = AppSettings.wishlistAlerts
+                ? "Detected " + parts.joined(separator: " and ") + " and sent notifications."
+                : "Detected " + parts.joined(separator: " and ") + "."
         } else if safeAlerts > 0 {
             priceCheckStatus = "Checked \(store.items.count) item\(store.items.count == 1 ? "" : "s") — Safe to Spend now covers \(safeAlerts) item\(safeAlerts == 1 ? "" : "s")."
         } else {

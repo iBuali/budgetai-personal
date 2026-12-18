@@ -74,7 +74,6 @@ struct InsightsAlertsCenterView: View {
         .canvasBackground()
         .navigationTitle("Insights & Alerts")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
     }
 
     private func alertCard(_ alert: FinancialAlert, isHistory: Bool) -> some View {
