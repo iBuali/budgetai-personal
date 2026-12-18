@@ -398,20 +398,29 @@ enum FinancialProjectionEngine {
     /// Resolves all accounts (assets, loans, and credit cards) selected for FALAK Time Machine
     /// using the Accounts-style exclusion filter (`Keys.timeMachineExcludedAccounts`), with backward
     /// compatibility for legacy `AppSettings.timeMachineAccountIDs`. Defaults to all accounts.
+    /// Enforces selecting at most one `.bank` account while preserving all selected non-bank assets and liabilities.
     static func resolveTimeMachineAccounts(from accounts: [Account]) -> [Account] {
         if let rawExcluded = UserDefaults.standard.string(forKey: Keys.timeMachineExcludedAccounts) {
             let excluded = AppSettings.timeMachineExcludedIDs(from: rawExcluded)
-            return accounts.filter { !excluded.contains($0.id) }
+            return enforceSingleBankSelection(in: accounts.filter { !excluded.contains($0.id) })
         }
         let chosenIDs = AppSettings.timeMachineAccountIDs
         if !chosenIDs.isEmpty {
             let byID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
             let matched = chosenIDs.compactMap { byID[$0] }
             if !matched.isEmpty {
-                return matched
+                return enforceSingleBankSelection(in: matched)
             }
         }
-        return accounts
+        return enforceSingleBankSelection(in: accounts)
+    }
+
+    private static func enforceSingleBankSelection(in selected: [Account]) -> [Account] {
+        let banks = selected.filter { $0.kind == .bank }
+        guard banks.count > 1 else { return selected }
+        let preferredID = UUID(uuidString: UserDefaults.standard.string(forKey: Keys.timeMachineMainAccountID) ?? "")
+        let keepBank = banks.first(where: { $0.id == preferredID }) ?? banks.first
+        return selected.filter { $0.kind != .bank || $0.id == keepBank?.id }
     }
 
     /// Resolves the primary asset account for FALAK Time Machine (`resolveTimeMachineAccounts(from:)`).
@@ -654,10 +663,8 @@ enum FinancialProjectionEngine {
         let cardIDs = Set(creditCards.map(\.id))
         let currentVisaBalance = creditCards.reduce(0.0) { $0 + $1.cardUsedBalance }
 
-        let rawStartingBalance = f.totalAssets > 0
-            ? f.totalAssets
-            : f.liquidBalance
-        let startingBalance = rawStartingBalance - currentVisaBalance
+        // Match Home page Net Worth for the selected scope: totalAssets - totalLiabilities
+        let startingBalance = f.netWorth
 
         // Lookback window (up to 90 days) for historical salary & variable daily spending
         let lookbackStart = cal.date(byAdding: .day, value: -90, to: today) ?? today
@@ -1004,12 +1011,16 @@ enum FinancialProjectionEngine {
         events.sort { $0.date < $1.date }
         allCandidateEvents.sort { $0.date < $1.date }
 
-        // Build Actual Past Timeline (current cycle anchored smoothly to Time Machine startingBalance)
-        let rawActual = f.balanceSeries().actual
-        let anchorOffset = rawActual.last.map { startingBalance - $0.value } ?? 0
-        let actualPoints: [ProjectionTimelinePoint] = rawActual.map {
-            ProjectionTimelinePoint(date: $0.date, balance: $0.value + anchorOffset, isActual: true)
-        }
+        // Build Actual Past Timeline chronologically from salary date (or cycle start) forward,
+        // applying all actual transaction types and newly added assets strictly from their creation date,
+        // and ending Today at `startingBalance` (equal to Net Worth for selected accounts).
+        let actualPoints = buildHistoricalTimeline(
+            finance: f,
+            now: now,
+            settings: settings,
+            cycleStart: cycleWindow.start,
+            calendar: cal
+        )
 
         // Build Projected Timeline (day-by-day simulation from today until horizonEnd)
         var runningBalance = startingBalance + (cashflowByDay[today] ?? 0)
@@ -2098,5 +2109,209 @@ enum FinancialProjectionEngine {
             lastMonthAfterTodayPoints: lastAfterToday,
             allLastMonthPoints: allLastPoints
         )
+    }
+
+    // MARK: - Salary-Anchored Historical Balance Reconstruction
+
+    /// Builds actual daily Net Worth points chronologically forward from the detected salary date
+    /// (or cycle start when no salary is present), applying all real transaction types and adding
+    /// newly created assets strictly from their creation date onward, ending Today at `f.netWorth`.
+    private static func buildHistoricalTimeline(
+        finance f: Finance,
+        now: Date,
+        settings: AppSettings,
+        cycleStart: Date,
+        calendar cal: Calendar
+    ) -> [ProjectionTimelinePoint] {
+        let today = cal.startOfDay(for: now)
+        let endOfToday = cal.date(byAdding: .day, value: 1, to: today) ?? now.addingTimeInterval(86_400)
+        let nwAccounts = f.accounts.filter(\.includeInNetWorth)
+        guard !nwAccounts.isEmpty else { return [] }
+
+        let pastTxs = f.transactions.filter { !$0.isPending && $0.date < endOfToday }
+        let selectedBank = nwAccounts.first(where: { $0.kind == .bank })
+        let primaryFallbackID = (selectedBank ?? nwAccounts.first(where: { !$0.kind.isLiability }))?.id
+        let preferredSalaryAccountIDs: Set<UUID> = {
+            if let bank = selectedBank { return [bank.id] }
+            return Set(nwAccounts.filter { !$0.kind.isLiability }.map(\.id))
+        }()
+
+        let salaryTx = detectSalaryTransaction(
+            in: pastTxs,
+            preferredAccountIDs: preferredSalaryAccountIDs,
+            cycleStart: cycleStart,
+            today: today,
+            calendar: cal
+        )
+
+        let thirtyDaysAgo = cal.date(byAdding: .day, value: -30, to: today) ?? today
+        let fallbackStart = min(today, max(cal.startOfDay(for: cycleStart), thirtyDaysAgo))
+        let historyStart: Date = {
+            if let sal = salaryTx {
+                return min(today, cal.startOfDay(for: sal.date))
+            }
+            return fallbackStart
+        }()
+
+        var days: [Date] = []
+        var cursor = historyStart
+        while cursor <= today {
+            days.append(cursor)
+            guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
+            cursor = next
+        }
+        guard !days.isEmpty else {
+            return [ProjectionTimelinePoint(date: today, balance: f.netWorth, isActual: true)]
+        }
+
+        let salaryBankID = salaryTx?.accountID ?? primaryFallbackID
+        var totalByDay = Array(repeating: 0.0, count: days.count)
+
+        for acc in nwAccounts {
+            if acc.kind == .loan { continue }
+            let currentNW = acc.kind.isLiability ? -acc.netWorthLiabilityAmount : acc.balance
+
+            if let sal = salaryTx, acc.id == salaryBankID {
+                var postByDay: [Date: Double] = [:]
+                for tx in pastTxs {
+                    guard tx.id != sal.id else { continue }
+                    let afterSalaryMoment = tx.date > sal.date || (tx.date == sal.date && !tx.isOrdinaryIncome)
+                    guard afterSalaryMoment else { continue }
+                    let eff = accountNetWorthEffect(tx, for: acc, primaryFallbackID: primaryFallbackID)
+                    guard eff != 0 else { continue }
+                    let txDay = cal.startOfDay(for: tx.date)
+                    postByDay[txDay, default: 0] += eff
+                }
+
+                let bankStartAfterSalary: Double
+                if let smsBal = sal.smsBalance {
+                    bankStartAfterSalary = smsBal
+                } else {
+                    let totalPostDelta = postByDay.values.reduce(0, +)
+                    bankStartAfterSalary = currentNW - totalPostDelta
+                }
+
+                var running = bankStartAfterSalary
+                for i in days.indices {
+                    running += (postByDay[days[i]] ?? 0)
+                    totalByDay[i] += (i == days.count - 1) ? currentNW : running
+                }
+                continue
+            }
+
+            let isAssetCreatedAfterStart: Bool = {
+                guard acc.kind != .bank && !acc.kind.isLiability else { return false }
+                return cal.startOfDay(for: acc.createdAt) > historyStart
+            }()
+
+            let createdDay = cal.startOfDay(for: acc.createdAt)
+            let activeStartDay = isAssetCreatedAfterStart ? createdDay : historyStart
+            if activeStartDay > today {
+                totalByDay[days.count - 1] += currentNW
+                continue
+            }
+
+            var effectsByDay: [Date: Double] = [:]
+            var totalDelta = 0.0
+            for tx in pastTxs {
+                let inRange: Bool
+                if isAssetCreatedAfterStart {
+                    inRange = tx.date >= acc.createdAt
+                } else {
+                    inRange = tx.date >= historyStart
+                }
+                guard inRange else { continue }
+                let eff = accountNetWorthEffect(tx, for: acc, primaryFallbackID: primaryFallbackID)
+                guard eff != 0 else { continue }
+                let txDay = cal.startOfDay(for: tx.date)
+                effectsByDay[txDay, default: 0] += eff
+                totalDelta += eff
+            }
+
+            let openingBalance = currentNW - totalDelta
+            var running = openingBalance
+            for i in days.indices {
+                let day = days[i]
+                if day < activeStartDay {
+                    continue
+                }
+                running += (effectsByDay[day] ?? 0)
+                totalByDay[i] += (i == days.count - 1) ? currentNW : running
+            }
+        }
+
+        // Guarantee Today matches `f.netWorth` cleanly
+        totalByDay[days.count - 1] = f.netWorth
+
+        return zip(days, totalByDay).map { day, val in
+            ProjectionTimelinePoint(date: day, balance: val, isActual: true)
+        }
+    }
+
+    private static func detectSalaryTransaction(
+        in pastTxs: [MoneyTransaction],
+        preferredAccountIDs: Set<UUID>,
+        cycleStart: Date,
+        today: Date,
+        calendar cal: Calendar
+    ) -> MoneyTransaction? {
+        let cycleSearchStart = cal.date(byAdding: .day, value: -7, to: cycleStart) ?? cycleStart
+        let lookback45 = cal.date(byAdding: .day, value: -45, to: today) ?? today
+
+        func matchesPreferredAccount(_ tx: MoneyTransaction) -> Bool {
+            guard !preferredAccountIDs.isEmpty else { return true }
+            if let accID = tx.accountID {
+                return preferredAccountIDs.contains(accID)
+            }
+            return true
+        }
+
+        let explicitKeywords = ["salary", "payroll", "wages", "stipend", "راتب", "رواتب", "معاش"]
+        let explicitSalaries = pastTxs.filter { tx in
+            guard tx.isOrdinaryIncome, tx.amount > 0, matchesPreferredAccount(tx) else { return false }
+            let haystack = "\(tx.merchant) \(tx.note) \(tx.rawText) \(tx.smsClassificationReason) \(tx.categoryRaw)".lowercased()
+            return explicitKeywords.contains(where: { haystack.contains($0) })
+        }
+
+        if let inCycleExplicit = explicitSalaries
+            .filter({ $0.date >= cycleSearchStart })
+            .max(by: { $0.date < $1.date }) {
+            return inCycleExplicit
+        }
+        if let recentExplicit = explicitSalaries
+            .filter({ $0.date >= lookback45 })
+            .max(by: { $0.date < $1.date }) {
+            return recentExplicit
+        }
+
+        let incomeCandidates = pastTxs.filter { tx in
+            guard tx.isOrdinaryIncome, tx.amount > 0, matchesPreferredAccount(tx) else { return false }
+            let isIncomeCategoryOrType = (tx.category == .income) || (tx.smsTransactionType == .income)
+            return isIncomeCategoryOrType && tx.date >= cycleSearchStart
+        }
+        return incomeCandidates.max {
+            if abs($0.amount - $1.amount) > 0.01 { return $0.amount < $1.amount }
+            return $0.date < $1.date
+        }
+    }
+
+    /// Net-worth impact of `tx` on a single `account`.
+    /// Two-sided transfers subtract on `tx.accountID` and add on `tx.toAccountID` (so when both accounts are selected,
+    /// internal transfers cancel cleanly to 0 without double-counting; `.loan` destinations contribute 0 to Net Worth).
+    private static func accountNetWorthEffect(
+        _ tx: MoneyTransaction,
+        for account: Account,
+        primaryFallbackID: UUID?
+    ) -> Double {
+        guard account.kind != .loan else { return 0 }
+        if let toID = tx.toAccountID {
+            if tx.accountID == toID { return 0 }
+            if tx.accountID == account.id { return -tx.amount }
+            if toID == account.id { return tx.amount }
+            return 0
+        }
+        let matchesAccount = (tx.accountID == account.id) || (tx.accountID == nil && account.id == primaryFallbackID)
+        guard matchesAccount else { return 0 }
+        return tx.isIncome ? tx.amount : -tx.amount
     }
 }

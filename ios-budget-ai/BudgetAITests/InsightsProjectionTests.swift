@@ -864,4 +864,210 @@ struct InsightsProjectionTests {
         #expect(abs(bdParsed.price - 12.500) < 0.001)
         #expect(bdParsed.currencyCode == "BHD")
     }
+
+    @Test func timeMachineSalaryAnchoredHistoryAllTxTypesAndNetWorthToday() throws {
+        let cal = Calendar.current
+        let now = Date()
+        let today = cal.startOfDay(for: now)
+        let salaryDay = cal.date(byAdding: .day, value: -10, to: today)!
+
+        let bisb = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 1_175.0)
+        bisb.createdAt = cal.date(byAdding: .day, value: -20, to: today)!
+        let cash = Account(name: "Cash", kind: .cash, institution: "", balance: 140.0)
+        cash.createdAt = cal.date(byAdding: .day, value: -15, to: today)!
+        let loan = Account(name: "Auto Loan", kind: .loan, institution: "BBK", balance: 2_000.0)
+        loan.loanMonthlyInstallment = 100.0
+
+        // Salary: post-salary SMS balance = 1,200 (pre-salary 200 + 1000 salary)
+        let salary = MoneyTransaction(
+            amount: 1_000.0,
+            isIncome: true,
+            merchant: "Salary",
+            category: .income,
+            date: salaryDay.addingTimeInterval(3600),
+            source: .sms,
+            accountID: bisb.id
+        )
+        salary.smsTransactionType = .income
+        salary.smsBalance = 1_200.0
+
+        let cardSpend = MoneyTransaction(
+            amount: 100.0,
+            isIncome: false,
+            merchant: "City Centre",
+            category: .shopping,
+            date: cal.date(byAdding: .day, value: -8, to: today)!.addingTimeInterval(3600),
+            source: .sms,
+            accountID: bisb.id
+        )
+        cardSpend.smsTransactionType = .expense
+
+        let cashSpend = MoneyTransaction(
+            amount: 50.0,
+            isIncome: false,
+            merchant: "Corner Bakery",
+            category: .shopping,
+            date: cal.date(byAdding: .day, value: -6, to: today)!.addingTimeInterval(3600),
+            source: .manual,
+            accountID: cash.id
+        )
+
+        let incomingTransfer = MoneyTransaction(
+            amount: 200.0,
+            isIncome: true,
+            merchant: "Client Transfer",
+            category: .transfers,
+            date: cal.date(byAdding: .day, value: -4, to: today)!.addingTimeInterval(3600),
+            source: .sms,
+            accountID: bisb.id
+        )
+        incomingTransfer.smsTransactionType = .transferIn
+
+        let outgoingTransfer = MoneyTransaction(
+            amount: 80.0,
+            isIncome: false,
+            merchant: "Rent Share",
+            category: .transfers,
+            date: cal.date(byAdding: .day, value: -3, to: today)!.addingTimeInterval(3600),
+            source: .sms,
+            accountID: bisb.id
+        )
+        outgoingTransfer.smsTransactionType = .transferOut
+
+        let bankFee = MoneyTransaction(
+            amount: 5.0,
+            isIncome: false,
+            merchant: "Fawri Fee",
+            category: .bills,
+            date: cal.date(byAdding: .day, value: -2, to: today)!.addingTimeInterval(3600),
+            source: .sms,
+            accountID: bisb.id
+        )
+        bankFee.smsTransactionType = .fee
+
+        // Internal transfer BisB -> Cash: both accounts are included, so net impact = 0 (no double-count)
+        let internalTopUp = MoneyTransaction(
+            amount: 40.0,
+            isIncome: false,
+            merchant: "Cash Withdrawal",
+            category: .internalTransfer,
+            date: cal.date(byAdding: .day, value: -1, to: today)!.addingTimeInterval(3600),
+            source: .manual,
+            accountID: bisb.id
+        )
+        internalTopUp.smsTransactionType = .internalTransfer
+        internalTopUp.toAccountID = cash.id
+
+        // Net changes on BisB after salary: -100 + 200 - 80 - 5 - 40 = -25 -> 1200 - 25 = 1175
+        // Net changes on Cash after -15d creation: -50 + 40 = -10 -> opening Cash = 140 - (-10) = 150
+        let settings = AppSettings()
+        settings.cycleDay = cal.component(.day, from: salaryDay)
+
+        let finance = Finance(
+            accounts: [bisb, cash, loan],
+            transactions: [salary, cardSpend, cashSpend, incomingTransfer, outgoingTransfer, bankFee, internalTopUp],
+            budgets: [],
+            bills: [],
+            goals: [],
+            settings: settings,
+            now: now
+        )
+
+        let proj = FinancialProjectionEngine.project(finance: finance, settings: settings, now: now)
+        // Starting point on salary date = 1200 (BisB) + 150 (Cash) = 1350 (salary not counted twice)
+        #expect(proj.actualPoints.count == 11)
+        #expect(cal.isDate(try #require(proj.actualPoints.first?.date), inSameDayAs: salaryDay))
+        #expect(abs((proj.actualPoints.first?.balance ?? 0) - 1_350.0) < 0.01)
+        // After -100 cardSpend on day -8 -> 1250
+        #expect(abs(proj.actualPoints[2].balance - 1_250.0) < 0.01)
+        // After -50 cashSpend on day -6 -> 1200
+        #expect(abs(proj.actualPoints[4].balance - 1_200.0) < 0.01)
+        // After +200 incomingTransfer on day -4 -> 1400
+        #expect(abs(proj.actualPoints[6].balance - 1_400.0) < 0.01)
+        // After -80 outgoingTransfer on day -3 -> 1320
+        #expect(abs(proj.actualPoints[7].balance - 1_320.0) < 0.01)
+        // After -5 bankFee on day -2 -> 1315
+        #expect(abs(proj.actualPoints[8].balance - 1_315.0) < 0.01)
+        // Internal transfer BisB -> Cash on day -1 preserves 1315 (zero net change)
+        #expect(abs(proj.actualPoints[9].balance - 1_315.0) < 0.01)
+        // Today point equals Home Net Worth (1175 + 140 = 1315)
+        #expect(abs((proj.actualPoints.last?.balance ?? 0) - finance.netWorth) < 0.001)
+        #expect(abs(proj.startingBalance - finance.netWorth) < 0.001)
+    }
+
+    @Test func timeMachineNewlyAddedAssetStartsFromCreationDateAndFilterAllowsOneBankManyAssets() throws {
+        let cal = Calendar.current
+        let now = Date()
+        let today = cal.startOfDay(for: now)
+        let salaryDay = cal.date(byAdding: .day, value: -10, to: today)!
+
+        let bisb = Account(name: "BisB", kind: .bank, institution: "BisB", balance: 500.0)
+        bisb.createdAt = cal.date(byAdding: .day, value: -20, to: today)!
+        let ila = Account(name: "ila", kind: .bank, institution: "ila", balance: 900.0)
+        ila.createdAt = cal.date(byAdding: .day, value: -20, to: today)!
+        let gold = Account(name: "Gold", kind: .investment, institution: "", balance: 800.0)
+        gold.createdAt = cal.date(byAdding: .day, value: -4, to: today)!
+        let cash = Account(name: "Cash", kind: .cash, institution: "", balance: 100.0)
+        cash.createdAt = cal.date(byAdding: .day, value: -15, to: today)!
+
+        // 1. Single-bank + multi-other-asset filter check
+        let allAccounts = [bisb, ila, cash, gold]
+        let prevExcluded = UserDefaults.standard.string(forKey: Keys.timeMachineExcludedAccounts)
+        let prevMain = UserDefaults.standard.string(forKey: Keys.timeMachineMainAccountID)
+        defer {
+            UserDefaults.standard.set(prevExcluded, forKey: Keys.timeMachineExcludedAccounts)
+            UserDefaults.standard.set(prevMain, forKey: Keys.timeMachineMainAccountID)
+        }
+        UserDefaults.standard.set("", forKey: Keys.timeMachineExcludedAccounts)
+        UserDefaults.standard.removeObject(forKey: Keys.timeMachineMainAccountID)
+
+        let defaultResolved = FinancialProjectionEngine.resolveTimeMachineAccounts(from: allAccounts)
+        #expect(defaultResolved.filter { $0.kind == .bank }.count == 1)
+        #expect(defaultResolved.contains(where: { $0.id == bisb.id }))
+        #expect(defaultResolved.contains(where: { $0.id == cash.id }))
+        #expect(defaultResolved.contains(where: { $0.id == gold.id }))
+
+        let switchedRaw = AppSettings.toggleTimeMachineAccount(ila.id, in: "", accounts: allAccounts)
+        UserDefaults.standard.set(switchedRaw, forKey: Keys.timeMachineExcludedAccounts)
+        let switchedResolved = FinancialProjectionEngine.resolveTimeMachineAccounts(from: allAccounts)
+        #expect(switchedResolved.filter { $0.kind == .bank }.map(\.id) == [ila.id])
+        #expect(switchedResolved.contains(where: { $0.id == cash.id }))
+        #expect(switchedResolved.contains(where: { $0.id == gold.id }))
+
+        // 2. Newly added asset (`Gold` on day -4) must NOT apply before day -4
+        let salary = MoneyTransaction(
+            amount: 500.0,
+            isIncome: true,
+            merchant: "Salary",
+            category: .income,
+            date: salaryDay.addingTimeInterval(3600),
+            source: .sms,
+            accountID: bisb.id
+        )
+        salary.smsTransactionType = .income
+        salary.smsBalance = 500.0
+
+        let settings = AppSettings()
+        settings.cycleDay = cal.component(.day, from: salaryDay)
+        let scoped = Finance(
+            accounts: [bisb, cash, gold],
+            transactions: [salary],
+            budgets: [],
+            bills: [],
+            goals: [],
+            settings: settings,
+            now: now
+        )
+        let proj = FinancialProjectionEngine.project(finance: scoped, settings: settings, now: now)
+        #expect(proj.actualPoints.count == 11)
+        // Before Gold was created (day -10 ..< day -4): BisB (500) + Cash (100) = 600
+        for idx in 0..<6 {
+            #expect(abs(proj.actualPoints[idx].balance - 600.0) < 0.01)
+        }
+        // From Gold's creation day (day -4 -> idx 6) through Today (idx 10): 600 + 800 = 1400
+        for idx in 6...10 {
+            #expect(abs(proj.actualPoints[idx].balance - 1_400.0) < 0.01)
+        }
+        #expect(abs((proj.actualPoints.last?.balance ?? 0) - scoped.netWorth) < 0.001)
+    }
 }

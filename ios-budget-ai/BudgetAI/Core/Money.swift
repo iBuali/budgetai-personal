@@ -86,6 +86,57 @@ enum AppSettings {
         return set.map(\.uuidString).sorted().joined(separator: ",")
     }
 
+    /// Toggles an account inside the Time Machine filter while enforcing single-select for `.bank` accounts
+    /// and multi-select for all other assets and liabilities.
+    static func toggleTimeMachineAccount(_ id: UUID, in raw: String, accounts: [Account]) -> String {
+        var set = timeMachineExcludedIDs(from: raw)
+        if let target = accounts.first(where: { $0.id == id }), target.kind == .bank {
+            if set.contains(id) {
+                set.remove(id)
+                for acc in accounts where acc.kind == .bank && acc.id != id {
+                    set.insert(acc.id)
+                }
+            } else {
+                // If other banks were somehow not yet excluded, switch cleanly; otherwise toggle off.
+                let otherIncludedBanks = accounts.filter { $0.kind == .bank && $0.id != id && !set.contains($0.id) }
+                if !otherIncludedBanks.isEmpty {
+                    for acc in otherIncludedBanks {
+                        set.insert(acc.id)
+                    }
+                } else {
+                    set.insert(id)
+                }
+            }
+            return set.map(\.uuidString).sorted().joined(separator: ",")
+        }
+        if set.contains(id) {
+            set.remove(id)
+        } else {
+            set.insert(id)
+        }
+        return set.map(\.uuidString).sorted().joined(separator: ",")
+    }
+
+    /// Selects one bank account (preserving `preferredBankID` if valid) plus all other assets and liabilities.
+    static func selectDefaultTimeMachineExcluded(_ accounts: [Account], preferredBankID: UUID? = nil) -> String {
+        let banks = accounts.filter { $0.kind == .bank }
+        guard banks.count > 1 else { return "" }
+        let kept = banks.first(where: { $0.id == preferredBankID }) ?? banks.first
+        return banks.filter { $0.id != kept?.id }.map(\.id.uuidString).sorted().joined(separator: ",")
+    }
+
+    /// Normalizes a raw exclusion string so at most one `.bank` account remains unexcluded.
+    static func normalizedTimeMachineExcluded(_ raw: String, accounts: [Account], preferredBankID: UUID? = nil) -> String {
+        var set = timeMachineExcludedIDs(from: raw)
+        let includedBanks = accounts.filter { $0.kind == .bank && !set.contains($0.id) }
+        guard includedBanks.count > 1 else { return raw }
+        let keep = includedBanks.first(where: { $0.id == preferredBankID }) ?? includedBanks.first
+        for bank in includedBanks where bank.id != keep?.id {
+            set.insert(bank.id)
+        }
+        return set.map(\.uuidString).sorted().joined(separator: ",")
+    }
+
     static func setAllTimeMachineExcluded(_ accounts: [Account]) -> String {
         accounts.map(\.id.uuidString).sorted().joined(separator: ",")
     }

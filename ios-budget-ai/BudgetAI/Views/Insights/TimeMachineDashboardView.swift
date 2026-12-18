@@ -138,7 +138,7 @@ struct TimeMachineDashboardView: View {
     private func mainAccountBanner(_ chosen: [Account]) -> some View {
         let assetCount = chosen.filter { !$0.kind.isLiability }.count
         let liabilityCount = chosen.filter { $0.kind.isLiability }.count
-        let totalNetBalance = chosen.reduce(0.0) { $0 + ($1.kind.isLiability ? -$1.netWorthLiabilityAmount : $1.balance) }
+        let totalNetBalance = chosen.filter(\.includeInNetWorth).reduce(0.0) { $0 + ($1.kind.isLiability ? -$1.netWorthLiabilityAmount : $1.balance) }
         let title: String = {
             if chosen.isEmpty { return "No accounts selected" }
             if chosen.count == accounts.count { return "All Accounts & Liabilities" }
@@ -231,19 +231,25 @@ struct TimeMachineDashboardView: View {
     private func heroSummaryCard(_ p: FinancialProjectionResult) -> some View {
         let statusTint = statusColor(p.payCycleStatus)
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text("Will I make it to payday?")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.ink)
-                Spacer()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 4)
                 Text(p.payCycleStatus.title)
                     .font(.caption2.weight(.bold))
+                    .lineLimit(1)
+                    .fixedSize()
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(statusTint.opacity(0.14), in: Capsule())
                     .foregroundStyle(statusTint)
-                Text(p.uncertainty.title)
+                Text(uncertaintyShortLabel(p.uncertainty))
                     .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize()
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Theme.track, in: Capsule())
@@ -321,23 +327,51 @@ struct TimeMachineDashboardView: View {
 
             Divider()
 
-            HStack(spacing: 12) {
+            HStack(spacing: 16) {
                 miniStat("Current Amount", value: Money.format(p.startingBalance, currency), color: Theme.ink)
                 miniStat("Committed Left", value: Money.format(-p.committedOutflowsInWindow, currency, signed: p.committedOutflowsInWindow > 0), color: Theme.negative)
-                miniStat(
-                    p.remainingEssentialBudgets > 0.005 ? "After Budgets" : "Variable Range",
-                    value: p.remainingEssentialBudgets > 0.005
-                        ? Money.format(p.projectedEndAfterBudgets, currency)
-                        : (p.hasVariableBand
-                            ? "\(Money.format(p.bandLowEndBalance, currency))–\(Money.format(p.bandHighEndBalance, currency))"
-                            : "Low data"),
-                    color: p.remainingEssentialBudgets > 0.005
-                        ? (p.projectedEndAfterBudgets < 0 ? Theme.negative : Theme.cobalt)
-                        : (p.hasVariableBand ? Theme.cobalt : Theme.secondaryInk)
-                )
+            }
+
+            if p.hasVariableBand || p.remainingEssentialBudgets > 0.005 {
+                VStack(spacing: 6) {
+                    if p.hasVariableBand {
+                        HStack(spacing: 8) {
+                            Text("Variable Range")
+                                .font(.caption2)
+                                .foregroundStyle(Theme.secondaryInk)
+                            Spacer()
+                            Text("\(Money.format(p.bandLowEndBalance, currency)) – \(Money.format(p.bandHighEndBalance, currency))")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(Theme.cobalt)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                    }
+                    if p.remainingEssentialBudgets > 0.005 {
+                        HStack(spacing: 8) {
+                            Text("After Essential Budgets")
+                                .font(.caption2)
+                                .foregroundStyle(Theme.secondaryInk)
+                            Spacer()
+                            Text(Money.format(p.projectedEndAfterBudgets, currency))
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(p.projectedEndAfterBudgets < 0 ? Theme.negative : Theme.cobalt)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.top, 2)
             }
         }
         .card()
+    }
+
+    private func uncertaintyShortLabel(_ u: ProjectionUncertainty) -> String {
+        switch u {
+        case .low: return "High conf."
+        case .medium: return "Moderate"
+        case .high: return "Low data"
+        }
     }
 
     private func statusColor(_ status: PayCycleStatus) -> Color {
@@ -608,49 +642,79 @@ struct TimeMachineDashboardView: View {
             ? p.horizonEnd
             : (Calendar.current.date(byAdding: .day, value: 1, to: minChartDate) ?? p.horizonEnd)
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Balance Projection")
-                        .font(.headline)
-                        .foregroundStyle(Theme.ink)
-                    if let hovered = hoveredPrimary {
-                        let eventNames = hoveredGroups
-                            .flatMap(\.events)
-                            .map(\.title)
-                        let displayName = eventNames.isEmpty ? hovered.title : eventNames.prefix(3).joined(separator: ", ")
-                        HStack(spacing: 5) {
-                            Image(systemName: hovered.symbol)
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(eventColor(hovered.primaryKind))
-                            Text("\(displayName) · \(hovered.dateLabel)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Theme.cobalt)
-                                .lineLimit(1)
-                        }
-                    } else if let pt = scrubbedPoint {
-                        Text("\(pt.isActual ? "Actual" : "Projected") · \(pt.date.formatted(.dateTime.month(.abbreviated).day().year()))")
-                            .font(.caption)
-                            .foregroundStyle(Theme.cobalt)
-                    } else {
-                        Text("Drag across chart to inspect · Tap icon for obligations")
-                            .font(.caption)
-                            .foregroundStyle(Theme.secondaryInk)
-                    }
-                }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("Balance Projection")
+                    .font(.headline)
+                    .foregroundStyle(Theme.ink)
                 Spacer()
                 if let pt = scrubbedPoint {
-                    VStack(alignment: .trailing, spacing: 1) {
+                    Text(pt.isActual ? "Actual · \(pt.date.formatted(.dateTime.day().month(.abbreviated)))" : "Projected · \(pt.date.formatted(.dateTime.day().month(.abbreviated)))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(pt.isActual ? Theme.secondaryInk : Theme.cobalt)
+                        .lineLimit(1)
+                }
+            }
+
+            if let pt = scrubbedPoint {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(pt.isActual ? "Actual Balance" : "Committed")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.secondaryInk)
                         Text(Money.format(pt.balance, currency))
                             .font(.subheadline.weight(.bold).monospacedDigit())
                             .foregroundStyle(pt.balance < 0 ? Theme.negative : Theme.ink)
-                        if p.hasVariableBand && !pt.isActual {
-                            Text("Est. \(Money.format(pt.expectedWithVariable, currency))")
-                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .lineLimit(1)
+                    }
+                    if !pt.isActual && p.hasVariableBand {
+                        Divider().frame(height: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Expected w/ spending")
+                                .font(.caption2)
+                                .foregroundStyle(Theme.secondaryInk)
+                            Text(Money.format(pt.expectedWithVariable, currency))
+                                .font(.subheadline.weight(.bold).monospacedDigit())
                                 .foregroundStyle(pt.expectedWithVariable < 0 ? Theme.negative : Theme.cobalt)
+                                .lineLimit(1)
                         }
+                        if abs(pt.bandHigh - pt.bandLow) > 0.01 {
+                            Spacer(minLength: 4)
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text("Range")
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.secondaryInk)
+                                Text("\(Money.short(pt.bandLow))–\(Money.short(pt.bandHigh))")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .lineLimit(1)
+                            }
+                        }
+                    } else {
+                        Spacer()
                     }
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Theme.track.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if let hovered = hoveredPrimary {
+                let eventNames = hoveredGroups
+                    .flatMap(\.events)
+                    .map(\.title)
+                let displayName = eventNames.isEmpty ? hovered.title : eventNames.prefix(3).joined(separator: ", ")
+                HStack(spacing: 5) {
+                    Image(systemName: hovered.symbol)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(eventColor(hovered.primaryKind))
+                    Text("\(displayName) · \(hovered.dateLabel)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.cobalt)
+                        .lineLimit(1)
+                }
+            } else {
+                Text("Drag across chart to inspect · Tap icon for obligations")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryInk)
             }
 
             if !hoveredGroups.isEmpty {
@@ -803,14 +867,16 @@ struct TimeMachineDashboardView: View {
                         .interpolationMethod(.catmullRom)
                     }
 
-                    // Today divider separating past Actual line from future projection
+                    // Today divider kept strictly inside the chart plot so it never overlaps the header
                     let todayMarker = Calendar.current.startOfDay(for: p.now)
                     if todayMarker >= minChartDate && todayMarker < maxChartDate {
                         RuleMark(x: .value("Today", todayMarker))
                             .foregroundStyle(Theme.secondaryInk.opacity(0.38))
                             .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
-                            .annotation(position: .top, spacing: 2, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) {
-                                if scrubbedPoint == nil {
+                        if scrubbedPoint == nil {
+                            PointMark(x: .value("Today", todayMarker), y: .value("TodayTop", yMax))
+                                .symbolSize(0)
+                                .annotation(position: .bottom, spacing: 2, overflowResolution: .init(x: .fit(to: .plot), y: .fit(to: .plot))) {
                                     Text("Today")
                                         .font(.system(size: 9, weight: .bold))
                                         .foregroundStyle(Theme.secondaryInk)
@@ -818,7 +884,7 @@ struct TimeMachineDashboardView: View {
                                         .padding(.vertical, 2)
                                         .background(Theme.track.opacity(0.9), in: Capsule())
                                 }
-                            }
+                        }
                     }
 
                     // Visible zero line scaled to the cycle
@@ -858,13 +924,6 @@ struct TimeMachineDashboardView: View {
                         RuleMark(x: .value("Selected", pt.date))
                             .foregroundStyle(Theme.cobalt.opacity(0.55))
                             .lineStyle(StrokeStyle(lineWidth: 1.4))
-                            .annotation(
-                                position: .top,
-                                spacing: 4,
-                                overflowResolution: .init(x: .fit(to: .chart), y: .disabled)
-                            ) {
-                                scrubTooltipView(for: pt, projection: p, hoveredGroups: hoveredGroups)
-                            }
                         PointMark(x: .value("Selected", pt.date), y: .value("Balance", pt.balance))
                             .symbolSize(75)
                             .foregroundStyle(Theme.cobalt)
@@ -921,6 +980,17 @@ struct TimeMachineDashboardView: View {
                             )
                     }
                 }
+                .chartXAxis {
+                    AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                        AxisGridLine().foregroundStyle(Theme.track)
+                        AxisValueLabel {
+                            if let d = value.as(Date.self) {
+                                Text(d.formatted(.dateTime.day().month(.abbreviated)))
+                                    .font(.caption2)
+                            }
+                        }
+                    }
+                }
                 .chartYAxis {
                     AxisMarks(position: .trailing) { v in
                         AxisGridLine().foregroundStyle(Theme.track)
@@ -954,46 +1024,6 @@ struct TimeMachineDashboardView: View {
             }
         }
         .card()
-    }
-
-    private func scrubTooltipView(
-        for pt: ProjectionTimelinePoint,
-        projection p: FinancialProjectionResult,
-        hoveredGroups: [FinancialEventGroup]
-    ) -> some View {
-        let dayItems = hoveredGroups.flatMap(\.events).prefix(2)
-        return VStack(alignment: .leading, spacing: 2) {
-            Text(pt.date.formatted(.dateTime.month(.abbreviated).day()))
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(Theme.secondaryInk)
-            Text("Committed: \(Money.format(pt.balance, currency))")
-                .font(.caption.weight(.bold).monospacedDigit())
-                .foregroundStyle(pt.balance < 0 ? Theme.negative : Theme.ink)
-            if p.hasVariableBand && !pt.isActual {
-                Text("Expected: \(Money.format(pt.expectedWithVariable, currency))")
-                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(pt.expectedWithVariable < 0 ? Theme.negative : Theme.cobalt)
-                if abs(pt.bandHigh - pt.bandLow) > 0.01 {
-                    Text("Range: \(Money.format(pt.bandLow, currency))–\(Money.format(pt.bandHigh, currency))")
-                        .font(.system(size: 9, weight: .medium).monospacedDigit())
-                        .foregroundStyle(Theme.secondaryInk)
-                }
-            }
-            ForEach(Array(dayItems)) { ev in
-                Text("\(ev.title): \(Money.format(ev.signedImpact, currency, signed: true))")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Theme.negative)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Theme.track, lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
     }
 
     // MARK: FALAK Insight Primary Card
@@ -1840,26 +1870,46 @@ private struct TimeMachineAccountsSheet: View {
     @Binding var excludedRaw: String
     @Environment(\.dismiss) private var dismiss
 
-    private var excludedSet: Set<UUID> {
-        AppSettings.timeMachineExcludedIDs(from: excludedRaw)
+    private var effectiveExcludedSet: Set<UUID> {
+        let resolvedIDs = Set(FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts).map(\.id))
+        return Set(accounts.map(\.id)).subtracting(resolvedIDs)
     }
 
     var body: some View {
+        let excluded = effectiveExcludedSet
+        let bankAccounts = accounts.filter { $0.kind == .bank }
+        let otherAssets = accounts.filter { !$0.kind.isLiability && $0.kind != .bank }
+        let liabilities = accounts.filter { $0.kind.isLiability }
+        let selectedBank = bankAccounts.first { !excluded.contains($0.id) }
+        let allNonBanksIncluded = accounts.filter { $0.kind != .bank }.allSatisfy { !excluded.contains($0.id) }
+        let isMaxSelected = !accounts.isEmpty && allNonBanksIncluded && (bankAccounts.isEmpty || selectedBank != nil)
+
         NavigationStack {
             List {
-                let assets = accounts.filter { !$0.kind.isLiability }
-                let liabilities = accounts.filter { $0.kind.isLiability }
-                if !assets.isEmpty {
-                    Section("Assets") {
-                        ForEach(assets) { account in
-                            accountRow(account)
+                if !bankAccounts.isEmpty {
+                    Section {
+                        ForEach(bankAccounts) { account in
+                            accountRow(account, excluded: excluded)
+                        }
+                    } header: {
+                        Text("Bank Account")
+                    } footer: {
+                        if bankAccounts.count > 1 {
+                            Text("Select one bank account at a time.")
+                        }
+                    }
+                }
+                if !otherAssets.isEmpty {
+                    Section("Other Assets") {
+                        ForEach(otherAssets) { account in
+                            accountRow(account, excluded: excluded)
                         }
                     }
                 }
                 if !liabilities.isEmpty {
                     Section("Loans & liabilities") {
                         ForEach(liabilities) { account in
-                            accountRow(account)
+                            accountRow(account, excluded: excluded)
                         }
                     }
                 }
@@ -1870,11 +1920,11 @@ private struct TimeMachineAccountsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(excludedSet.isEmpty ? "Clear all" : "Select all") {
-                        if excludedSet.isEmpty {
+                    Button(isMaxSelected ? "Clear all" : "Select all") {
+                        if isMaxSelected {
                             excludedRaw = AppSettings.setAllTimeMachineExcluded(accounts)
                         } else {
-                            excludedRaw = ""
+                            excludedRaw = AppSettings.selectDefaultTimeMachineExcluded(accounts, preferredBankID: selectedBank?.id)
                         }
                     }
                     .foregroundStyle(Theme.cobalt)
@@ -1885,14 +1935,22 @@ private struct TimeMachineAccountsSheet: View {
                 }
             }
         }
+        .onAppear {
+            let preferred = UUID(uuidString: UserDefaults.standard.string(forKey: Keys.timeMachineMainAccountID) ?? "")
+            let normalized = AppSettings.normalizedTimeMachineExcluded(excludedRaw, accounts: accounts, preferredBankID: preferred)
+            if normalized != excludedRaw {
+                excludedRaw = normalized
+            }
+        }
         .presentationDetents([.medium, .large])
     }
 
-    private func accountRow(_ account: Account) -> some View {
-        let isIncluded = !excludedSet.contains(account.id)
+    private func accountRow(_ account: Account, excluded: Set<UUID>) -> some View {
+        let isIncluded = !excluded.contains(account.id)
         let signed = account.kind.isLiability ? -account.netWorthLiabilityAmount : account.balance
+        let baseRaw = excluded.map(\.uuidString).sorted().joined(separator: ",")
         return Button {
-            excludedRaw = AppSettings.toggleTimeMachineAccount(account.id, in: excludedRaw)
+            excludedRaw = AppSettings.toggleTimeMachineAccount(account.id, in: baseRaw, accounts: accounts)
         } label: {
             HStack(spacing: 12) {
                 AccountIcon(account: account, size: 34)
