@@ -394,7 +394,7 @@ public enum FALAKWidgetFormat {
         }
     }
 
-    public static func money(_ value: Double, currency: String, decimals: Int? = nil) -> String {
+    public static func money(_ value: Double, _ currency: String, decimals: Int? = nil) -> String {
         let d = decimals ?? digits(for: currency)
         let rounded = (abs(value) * pow(10, Double(d))).rounded() / pow(10, Double(d))
         let f = NumberFormatter()
@@ -408,8 +408,8 @@ public enum FALAKWidgetFormat {
         return "\(sign)\(sym)\(gap)\(num)"
     }
 
-    public static func compact(_ value: Double, currency: String) -> String {
+    public static func compact(_ value: Double, _ currency: String) -> String {
         let d = abs(value) >= 1000 ? 0 : (abs(value) >= 100 ? 0 : 1)
-        return money(value, currency: currency, decimals: d)
+        return money(value, currency, decimals: d)
     }
 }
