@@ -302,6 +302,112 @@ struct RingView: View {
     }
 }
 
+/// Interactive Apple Fitness-style daily spending ring using FALAK's colors.
+/// Shifts from FALAK cobalt -> partially red as the ring approaches full -> full red once closed/exceeded.
+struct DailySpendRingView: View {
+    let progress: Double
+    let isShort: Bool
+    var lineWidth: CGFloat = 12
+    @State private var animatedProgress: Double = 0
+
+    private var ringColor: Color {
+        if isShort || progress >= 1.0 { return Theme.negative }
+        if progress >= 0.72 { return Theme.warning }
+        return Theme.cobalt
+    }
+
+    private var ringGradient: AngularGradient {
+        if isShort || progress >= 1.0 {
+            return AngularGradient(
+                gradient: Gradient(colors: [
+                    Color(hex: 0xFF6B6B),
+                    Theme.negative,
+                    Color(hex: 0xC81E1E),
+                    Theme.negative
+                ]),
+                center: .center
+            )
+        }
+        if progress >= 0.55 {
+            // Partially red near the leading edge as the ring begins to close
+            return AngularGradient(
+                gradient: Gradient(stops: [
+                    .init(color: Theme.cobalt, location: 0.0),
+                    .init(color: Color(hex: 0x7C5CFF), location: max(0.08, progress * 0.45)),
+                    .init(color: Theme.warning, location: max(0.20, progress * 0.74)),
+                    .init(color: Theme.negative, location: min(1.0, progress)),
+                    .init(color: Theme.negative, location: 1.0)
+                ]),
+                center: .center
+            )
+        }
+        return AngularGradient(
+            gradient: Gradient(stops: [
+                .init(color: Theme.cobalt, location: 0.0),
+                .init(color: Color(hex: 0x6D5BFF), location: 0.55),
+                .init(color: Color(hex: 0x8B7CFF), location: 1.0)
+            ]),
+            center: .center
+        )
+    }
+
+    private var trackColor: Color {
+        if isShort || progress >= 1.0 { return Theme.negative.opacity(0.16) }
+        if progress >= 0.55 { return Theme.warning.opacity(0.14) }
+        return Theme.cobaltSoft
+    }
+
+    var body: some View {
+        let target = min(max(progress, 0), 1)
+        let shown = min(max(animatedProgress, 0), 1)
+        GeometryReader { geo in
+            let size = min(geo.size.width, geo.size.height)
+            let radius = (size - lineWidth) / 2
+            let angle = (shown * 360.0 - 90.0) * .pi / 180.0
+            let tipX = geo.size.width / 2 + cos(angle) * radius
+            let tipY = geo.size.height / 2 + sin(angle) * radius
+            let tipColor: Color = (isShort || target >= 1.0 || target >= 0.55)
+                ? (target >= 0.55 || isShort ? Theme.negative : ringColor)
+                : Color(hex: 0x7C5CFF)
+
+            ZStack {
+                Circle()
+                    .stroke(trackColor, lineWidth: lineWidth)
+
+                if shown > 0.004 {
+                    Circle()
+                        .trim(from: 0, to: shown)
+                        .stroke(
+                            ringGradient,
+                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                        .shadow(color: ringColor.opacity(0.28), radius: 5, y: 1)
+
+                    // Apple Fitness-style overlapping glowing cap dot at the tip
+                    if shown > 0.03 {
+                        Circle()
+                            .fill(tipColor)
+                            .frame(width: lineWidth, height: lineWidth)
+                            .shadow(color: Color.black.opacity(shown >= 0.92 ? 0.30 : 0.14), radius: shown >= 0.92 ? 4 : 2)
+                            .position(x: tipX, y: tipY)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            withAnimation(.spring(response: 0.72, dampingFraction: 0.80)) {
+                animatedProgress = target
+            }
+        }
+        .onChange(of: target) { _, newVal in
+            withAnimation(.spring(response: 0.58, dampingFraction: 0.78)) {
+                animatedProgress = newVal
+            }
+        }
+    }
+}
+
 struct ProgressBar: View {
     let progress: Double
     var color: Color = Theme.cobalt

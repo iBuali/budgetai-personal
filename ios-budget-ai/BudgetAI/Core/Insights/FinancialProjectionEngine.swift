@@ -304,6 +304,90 @@ struct BuyNowSimulationResult: Hashable {
     let recommendations: [String]
 }
 
+// MARK: - Quick 1-Month Buy Now Verdict (shared by Time Machine & Wishlist)
+
+struct BuyNowQuickVerdict: Hashable {
+    let amount: Double
+    let status: SimulationStatus
+    let badgeTitle: String
+    let reason: String
+    let committedAfter: Double
+    let expectedAfter: Double
+    let lowestAfter: Double
+    let bandLowAfter: Double
+    let bandHighAfter: Double
+    let safePerDayAfter: Double
+    let daysUntilPayday: Int
+    let horizonEnd: Date
+}
+
+extension FinancialProjectionEngine {
+    /// Evaluates a purchase directly against the active 1-month Time Machine projection.
+    static func evaluateBuyNowQuick(
+        amount: Double,
+        projection p: FinancialProjectionResult,
+        currency: String = AppSettings.currency
+    ) -> BuyNowQuickVerdict {
+        let a = max(0, amount)
+        let days = max(1, p.daysUntilPayday)
+        let dateStr = p.horizonEnd.formatted(.dateTime.day().month(.abbreviated))
+
+        let committedAfter = p.projectedEndBalance - a
+        let lowestAfter = p.lowestBalance - a
+        let expectedBase = p.hasVariableBand
+            ? (p.projectedPoints.last?.expectedWithVariable ?? p.projectedEndBalance)
+            : p.projectedEndBalance
+        let expectedAfter = expectedBase - a
+        let bandLowAfter = p.bandLowEndBalance - a
+        let bandHighAfter = p.bandHighEndBalance - a
+        let safePerDayAfter = max(0, committedAfter) / Double(days)
+
+        let committedSafeBuffer = max(10.0, max(0, p.startingBalance) * 0.15)
+
+        let status: SimulationStatus
+        let badgeTitle: String
+        let reason: String
+
+        if lowestAfter < -0.0005 || committedAfter < -0.0005 {
+            status = .risk
+            badgeTitle = "Risky"
+            let shortfall = abs(min(lowestAfter, committedAfter))
+            reason = "Short by \(Money.format(shortfall, currency)) before payday (bills/commitments at risk)."
+        } else if p.hasVariableBand && expectedAfter < -0.0005 {
+            status = .caution
+            badgeTitle = "Caution"
+            reason = "Covers bills, but normal spending puts you \(Money.format(expectedAfter, currency)) by \(dateStr)."
+        } else if p.hasVariableBand && bandLowAfter < -0.0005 {
+            status = .caution
+            badgeTitle = "Caution"
+            reason = "Tight buffer — heavy spending days could dip to \(Money.format(bandLowAfter, currency))."
+        } else if committedAfter < committedSafeBuffer || safePerDayAfter < 2.0 {
+            status = .caution
+            badgeTitle = "Caution"
+            reason = "Leaves \(Money.format(safePerDayAfter, currency))/day until payday (\(days)d left)."
+        } else {
+            status = .safe
+            badgeTitle = "Safe to buy"
+            reason = "Leaves \(Money.format(expectedAfter, currency)) expected on \(dateStr) (\(Money.format(safePerDayAfter, currency))/day)."
+        }
+
+        return BuyNowQuickVerdict(
+            amount: a,
+            status: status,
+            badgeTitle: badgeTitle,
+            reason: reason,
+            committedAfter: committedAfter,
+            expectedAfter: expectedAfter,
+            lowestAfter: lowestAfter,
+            bandLowAfter: bandLowAfter,
+            bandHighAfter: bandHighAfter,
+            safePerDayAfter: safePerDayAfter,
+            daysUntilPayday: days,
+            horizonEnd: p.horizonEnd
+        )
+    }
+}
+
 // MARK: - Saving Goal Simulation Result
 
 enum SavingGoalPeriodPreset: String, CaseIterable, Identifiable {
@@ -1143,7 +1227,7 @@ enum FinancialProjectionEngine {
             assumptions.append("Unpaid loan installments (\(Money.format(monthlyLoans, currency))/mo) included.")
         }
         if currentVisaBalance > 0 {
-            assumptions.append("Current credit card balance (\(Money.format(currentVisaBalance, currency))) deducted from starting balance.")
+            assumptions.append("Current credit card balance (\(Money.format(currentVisaBalance, currency))) deducted from today's starting Net Worth (historical charges follow their transaction dates).")
         }
         if monthlyGoals > 0 {
             assumptions.append("Remaining monthly savings commitments included.")

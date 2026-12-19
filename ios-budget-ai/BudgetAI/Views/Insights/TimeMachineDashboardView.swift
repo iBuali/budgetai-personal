@@ -26,8 +26,17 @@ struct TimeMachineDashboardView: View {
     @State private var showAccountsFilter = false
     @State private var excludedEventIDs: Set<String> = []
     @State private var scrubbedComparisonDay: Int? = nil
-    @State private var aiInsight: PrimaryForecastInsight? = nil
-    @State private var loadingAI = false
+    @State private var buyNowAmountText: String = ""
+    @FocusState private var buyNowFocused: Bool
+
+    private var buyNowAmount: Double {
+        let normalized = buyNowAmountText
+            .replacingOccurrences(of: ",", with: "")
+            .replacingOccurrences(of: "٬", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let v = Double(normalized), v.isFinite, v > 0 else { return 0 }
+        return v
+    }
 
     private var selectedAccounts: [Account] {
         let _ = mainAccountIDRaw
@@ -79,17 +88,17 @@ struct TimeMachineDashboardView: View {
             period: period,
             mergeCategoriesUnderBills: true
         )
-        let activeInsight = aiInsight ?? projection.primaryInsight
+        let activeBuyNowAmount = buyNowAmount
+        let buyNowVerdict: BuyNowQuickVerdict? = (activeBuyNowAmount > 0.0005 && projection.hasSufficientData)
+            ? FinancialProjectionEngine.evaluateBuyNowQuick(amount: activeBuyNowAmount, projection: projection, currency: currency)
+            : nil
 
         ScrollView {
-            VStack(spacing: 16) {
+            VStack(spacing: 14) {
                 mainAccountBanner(selectedAccounts)
-                payCycleBanner(projection)
-                heroSummaryCard(projection)
-                projectionGraphCard(projection, graphGroups: graphGroups)
+                heroSummaryCard(projection, buyNowVerdict: buyNowVerdict)
+                projectionGraphCard(projection, graphGroups: graphGroups, buyNowVerdict: buyNowVerdict)
                 expenseComparisonCard(f, visaTransactions: visaTransactions)
-                falakInsightCard(activeInsight, projection: projection)
-                simulationsSection
                 upcomingEventsCard(projection, eventGroups: listGroups)
                 if !projection.missingData.isEmpty || !projection.assumptions.isEmpty {
                     assumptionsCard(projection)
@@ -99,9 +108,17 @@ struct TimeMachineDashboardView: View {
             .padding(.top, 8)
             .padding(.bottom, 28)
         }
+        .scrollDismissesKeyboard(.interactively)
         .canvasBackground()
         .navigationTitle("FALAK Time Machine")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") { buyNowFocused = false }
+                    .fontWeight(.semibold)
+            }
+        }
         .sheet(item: $selectedGroup) { group in
             ProjectionEventGroupSheet(
                 group: group,
@@ -117,17 +134,9 @@ struct TimeMachineDashboardView: View {
             )
         }
         .task(id: "\(selectedAccounts.map(\.id.uuidString).joined(separator: ","))-\(excludedAccountsRaw)-\(cycleStartDay)-\(transactions.count)-\(bills.count)-\(accounts.count)-\(goals.count)") {
-            aiInsight = nil
             selectedDate = nil
             pinnedDate = nil
             pinnedGroupID = nil
-            guard projection.hasSufficientData, GeminiAccount.isConfigured else { return }
-            loadingAI = true
-            let enhanced = await InsightsAIService.enhanceForecastInsight(projection: projection, currency: currency)
-            if !Task.isCancelled {
-                aiInsight = enhanced
-                loadingAI = false
-            }
         }
     }
 
@@ -198,38 +207,15 @@ struct TimeMachineDashboardView: View {
         )
     }
 
-    // MARK: Pay Cycle Window Pill
+    // MARK: Hero Summary ("Will I make it to payday?") + Inline Buy Now?
 
-    private func payCycleBanner(_ p: FinancialProjectionResult) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "calendar.badge.clock")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.cobalt)
-            Text("This Cycle · Through \(p.horizonEnd.formatted(.dateTime.day().month(.abbreviated)))")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.ink)
-            Spacer()
-            Text("\(p.daysUntilPayday)d left")
-                .font(.caption2.weight(.semibold).monospacedDigit())
-                .foregroundStyle(Theme.secondaryInk)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Theme.track, in: Capsule())
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Theme.track.opacity(0.7), lineWidth: 1)
-        )
-    }
-
-    // MARK: Hero Summary ("Will I make it to payday?")
-
-    private func heroSummaryCard(_ p: FinancialProjectionResult) -> some View {
+    private func heroSummaryCard(_ p: FinancialProjectionResult, buyNowVerdict: BuyNowQuickVerdict?) -> some View {
         let statusTint = statusColor(p.payCycleStatus)
-        return VStack(alignment: .leading, spacing: 12) {
+        let projectedExpectedEnd = p.hasVariableBand
+            ? (p.projectedPoints.last?.expectedWithVariable ?? p.projectedEndBalance)
+            : p.projectedEndBalance
+
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("Will I make it to payday?")
                     .font(.subheadline.weight(.semibold))
@@ -241,128 +227,220 @@ struct TimeMachineDashboardView: View {
                     .font(.caption2.weight(.bold))
                     .lineLimit(1)
                     .fixedSize()
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
                     .background(statusTint.opacity(0.14), in: Capsule())
                     .foregroundStyle(statusTint)
                 Text(uncertaintyShortLabel(p.uncertainty))
                     .font(.caption2.weight(.semibold))
                     .lineLimit(1)
                     .fixedSize()
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
                     .background(Theme.track, in: Capsule())
                     .foregroundStyle(Theme.secondaryInk)
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: 16) {
-                VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text("Projected on \(p.horizonEnd.formatted(.dateTime.day().month(.abbreviated)))")
                         .font(.caption2)
                         .foregroundStyle(Theme.secondaryInk)
-                    Text(Money.format(p.projectedEndBalance, currency))
-                        .font(.system(size: 30, weight: .bold).monospacedDigit())
-                        .foregroundStyle(p.projectedEndBalance < 0 ? Theme.negative : Theme.ink)
+                    Text(Money.format(projectedExpectedEnd, currency))
+                        .font(.system(size: 26, weight: .bold).monospacedDigit())
+                        .foregroundStyle(projectedExpectedEnd < 0 ? Theme.negative : Theme.ink)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
-                        .animatedNumber(p.projectedEndBalance)
+                        .animatedNumber(projectedExpectedEnd)
                 }
 
                 Spacer(minLength: 8)
 
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("Safe to spend / day")
-                        .font(.caption2)
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text("Safe / day · \(p.daysUntilPayday)d left")
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(Theme.secondaryInk)
                     Text(Money.format(p.safeToSpendPerDay, currency))
-                        .font(.title3.weight(.bold).monospacedDigit())
+                        .font(.headline.weight(.bold).monospacedDigit())
                         .foregroundStyle(statusTint)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
-                    Text("\(p.daysUntilPayday)d until payday")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(Theme.secondaryInk)
                 }
             }
 
             if let rDate = p.runwayDate, let daysBefore = p.daysBeforePaydayWhenRunsOut {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption.weight(.bold))
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(Theme.negative)
                     Text(daysBefore > 0
-                         ? "Runs out on \(rDate.formatted(.dateTime.day().month(.abbreviated))), \(daysBefore) day\(daysBefore == 1 ? "" : "s") before payday"
-                         : "Runs out on \(rDate.formatted(.dateTime.day().month(.abbreviated))) (payday eve)")
-                        .font(.caption.weight(.semibold))
+                         ? "Runs out \(rDate.formatted(.dateTime.day().month(.abbreviated))) (\(daysBefore)d before payday)"
+                         : "Runs out \(rDate.formatted(.dateTime.day().month(.abbreviated))) (payday eve)")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(Theme.negative)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.negative.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Theme.negative.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             if !excludedEventIDs.isEmpty {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Image(systemName: "slider.horizontal.below.rectangle")
-                        .font(.caption.weight(.semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(Theme.cobalt)
-                    Text("What-if simulation: \(excludedEventIDs.count) paused")
-                        .font(.caption.weight(.semibold))
+                    Text("\(excludedEventIDs.count) paused")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(Theme.cobalt)
                     Spacer()
                     Button("Reset") {
-                        withAnimation(.snappy) {
-                            excludedEventIDs.removeAll()
-                        }
+                        withAnimation(.snappy) { excludedEventIDs.removeAll() }
                     }
-                    .font(.caption.weight(.bold))
+                    .font(.caption2.weight(.bold))
                     .foregroundStyle(Theme.cobalt)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Theme.cobaltSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Theme.cobaltSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             Divider()
 
-            HStack(spacing: 16) {
-                miniStat("Current Amount", value: Money.format(p.startingBalance, currency), color: Theme.ink)
-                miniStat("Committed Left", value: Money.format(-p.committedOutflowsInWindow, currency, signed: p.committedOutflowsInWindow > 0), color: Theme.negative)
+            HStack(spacing: 12) {
+                HStack(spacing: 4) {
+                    Text("Current")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryInk)
+                    Text(Money.format(p.startingBalance, currency))
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    Text("Committed")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryInk)
+                    Text(Money.format(-p.committedOutflowsInWindow, currency, signed: p.committedOutflowsInWindow > 0))
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(p.committedOutflowsInWindow > 0.0005 ? Theme.negative : Theme.positive)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
             }
 
-            if p.hasVariableBand || p.remainingEssentialBudgets > 0.005 {
-                VStack(spacing: 6) {
-                    if p.hasVariableBand {
-                        HStack(spacing: 8) {
-                            Text("Variable Range")
-                                .font(.caption2)
-                                .foregroundStyle(Theme.secondaryInk)
-                            Spacer()
-                            Text("\(Money.format(p.bandLowEndBalance, currency)) – \(Money.format(p.bandHighEndBalance, currency))")
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(Theme.cobalt)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
+            if p.hasVariableBand {
+                HStack(spacing: 6) {
+                    Text("Variable Range")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryInk)
+                    Spacer()
+                    HStack(spacing: 0) {
+                        Text(Money.format(p.bandLowEndBalance, currency))
+                            .foregroundStyle(p.bandLowEndBalance < -0.0005 ? Theme.negative : Theme.cobalt)
+                        Text(" – ")
+                            .foregroundStyle(Theme.secondaryInk)
+                        Text(Money.format(p.bandHighEndBalance, currency))
+                            .foregroundStyle(p.bandHighEndBalance < -0.0005 ? Theme.negative : Theme.cobalt)
                     }
-                    if p.remainingEssentialBudgets > 0.005 {
-                        HStack(spacing: 8) {
-                            Text("After Essential Budgets")
-                                .font(.caption2)
-                                .foregroundStyle(Theme.secondaryInk)
-                            Spacer()
-                            Text(Money.format(p.projectedEndAfterBudgets, currency))
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(p.projectedEndAfterBudgets < 0 ? Theme.negative : Theme.cobalt)
-                                .lineLimit(1)
-                        }
-                    }
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 }
-                .padding(.top, 2)
+            }
+
+            if p.remainingEssentialBudgets > 0.005 {
+                HStack(spacing: 6) {
+                    Text("After Essential Budgets")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryInk)
+                    Spacer()
+                    Text(Money.format(p.projectedEndAfterBudgets, currency))
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(p.projectedEndAfterBudgets < 0 ? Theme.negative : Theme.cobalt)
+                        .lineLimit(1)
+                }
+            }
+
+            Divider()
+
+            // Inline Buy Now? Quick Check
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "cart.badge.questionmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Theme.cobalt)
+                        Text("Buy Now?")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Theme.ink)
+                    }
+
+                    HStack(spacing: 4) {
+                        Text(Money.symbol(currency))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.secondaryInk)
+                        TextField("0.000", text: $buyNowAmountText)
+                            .keyboardType(.decimalPad)
+                            .focused($buyNowFocused)
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(Theme.ink)
+                            .submitLabel(.done)
+                        if !buyNowAmountText.isEmpty {
+                            Button {
+                                withAnimation(.snappy(duration: 0.16)) {
+                                    buyNowAmountText = ""
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.secondaryInk)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear amount")
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Theme.track.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if let v = buyNowVerdict {
+                    let vColor = v.status.color
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: v.status.symbol)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(vColor)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(v.badgeTitle)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(vColor)
+                                Spacer(minLength: 4)
+                                Text("After: \(Money.format(v.expectedAfter, currency))")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(v.expectedAfter < -0.0005 ? Theme.negative : Theme.ink)
+                                    .lineLimit(1)
+                            }
+                            Text(v.reason)
+                                .font(.caption2)
+                                .foregroundStyle(Theme.secondaryInk)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(vColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                }
             }
         }
-        .card()
+        .card(padding: 13)
+        .animation(.snappy(duration: 0.2), value: buyNowVerdict?.status)
     }
 
     private func uncertaintyShortLabel(_ u: ProjectionUncertainty) -> String {
@@ -599,7 +677,13 @@ struct TimeMachineDashboardView: View {
 
     // MARK: Interactive Projection Graph with Actual vs Projected & Event Markers
 
-    private func projectionGraphCard(_ p: FinancialProjectionResult, graphGroups: [FinancialEventGroup]) -> some View {
+    private func projectionGraphCard(
+        _ p: FinancialProjectionResult,
+        graphGroups: [FinancialEventGroup],
+        buyNowVerdict: BuyNowQuickVerdict?
+    ) -> some View {
+        let previewDrop = buyNowVerdict?.amount ?? 0
+        let hasPreview = previewDrop > 0.0005
         let markerGroups = Array(graphGroups.prefix(24))
         let activeDate = selectedDate ?? pinnedDate
         let scrubbedPoint: ProjectionTimelinePoint? = {
@@ -627,8 +711,12 @@ struct TimeMachineDashboardView: View {
         let hoveredPrimary = hoveredGroups.first
 
         let allPoints = p.actualPoints + p.projectedPoints
-        let rawYMin = allPoints.flatMap { [$0.balance, $0.bandLow, $0.bandHigh] }.min() ?? 0
-        let rawYMax = allPoints.flatMap { [$0.balance, $0.bandLow, $0.bandHigh] }.max() ?? 100
+        let baseMinCandidates = allPoints.flatMap { [$0.balance, $0.bandLow, $0.bandHigh] }
+        let previewMinCandidates = hasPreview
+            ? p.projectedPoints.flatMap { [$0.balance - previewDrop, $0.bandLow - previewDrop] }
+            : []
+        let rawYMin = (baseMinCandidates + previewMinCandidates).min() ?? 0
+        let rawYMax = baseMinCandidates.max() ?? 100
         let rawSpread = rawYMax - rawYMin
         let minPad = max(10.0, max(abs(rawYMax), abs(rawYMin)) * 0.08)
         let includeZero = rawYMin <= 0 || (rawSpread > 1 && rawYMin < (rawYMax * 0.25))
@@ -666,14 +754,19 @@ struct TimeMachineDashboardView: View {
 
             ZStack(alignment: .leading) {
                 if let pt = scrubbedPoint {
+                    let drop = pt.isActual ? 0 : previewDrop
+                    let shownBalance = pt.balance - drop
+                    let shownExpected = pt.expectedWithVariable - drop
+                    let shownLow = pt.bandLow - drop
+                    let shownHigh = pt.bandHigh - drop
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(isSalaryStartPoint ? "Starting Balance" : (pt.isActual ? "Actual Balance" : "Committed"))
+                            Text(isSalaryStartPoint ? "Starting Balance" : (pt.isActual ? "Actual Balance" : (hasPreview ? "After Buy Now" : "Committed")))
                                 .font(.caption2)
                                 .foregroundStyle(Theme.secondaryInk)
-                            Text(Money.format(pt.balance, currency))
+                            Text(Money.format(shownBalance, currency))
                                 .font(.subheadline.weight(.bold).monospacedDigit())
-                                .foregroundStyle(pt.balance < 0 ? Theme.negative : Theme.ink)
+                                .foregroundStyle(shownBalance < 0 ? Theme.negative : (hasPreview && !pt.isActual ? (buyNowVerdict?.status.color ?? Theme.ink) : Theme.ink))
                                 .lineLimit(1)
                         }
                         if !pt.isActual && p.hasVariableBand {
@@ -682,21 +775,27 @@ struct TimeMachineDashboardView: View {
                                 Text("Expected w/ spending")
                                     .font(.caption2)
                                     .foregroundStyle(Theme.secondaryInk)
-                                Text(Money.format(pt.expectedWithVariable, currency))
+                                Text(Money.format(shownExpected, currency))
                                     .font(.subheadline.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(pt.expectedWithVariable < 0 ? Theme.negative : Theme.cobalt)
+                                    .foregroundStyle(shownExpected < 0 ? Theme.negative : Theme.cobalt)
                                     .lineLimit(1)
                             }
-                            if abs(pt.bandHigh - pt.bandLow) > 0.01 {
+                            if abs(shownHigh - shownLow) > 0.01 {
                                 Spacer(minLength: 4)
                                 VStack(alignment: .trailing, spacing: 2) {
                                     Text("Range")
                                         .font(.caption2)
                                         .foregroundStyle(Theme.secondaryInk)
-                                    Text("\(Money.short(pt.bandLow))–\(Money.short(pt.bandHigh))")
-                                        .font(.caption.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(Theme.secondaryInk)
-                                        .lineLimit(1)
+                                    HStack(spacing: 0) {
+                                        Text(Money.shortSigned(shownLow))
+                                            .foregroundStyle(shownLow.rounded() < 0 ? Theme.negative : Theme.secondaryInk)
+                                        Text("–")
+                                            .foregroundStyle(Theme.secondaryInk)
+                                        Text(Money.shortSigned(shownHigh))
+                                            .foregroundStyle(shownHigh.rounded() < 0 ? Theme.negative : Theme.secondaryInk)
+                                    }
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .lineLimit(1)
                                 }
                             }
                         } else {
@@ -736,10 +835,22 @@ struct TimeMachineDashboardView: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 6)
-                        Text(p.hasSufficientData ? "Drag chart to inspect" : "More history needed")
-                            .font(.caption2)
-                            .foregroundStyle(Theme.secondaryInk)
-                            .lineLimit(1)
+                        if let v = buyNowVerdict {
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text("After Buy Now")
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.secondaryInk)
+                                Text(Money.format(v.expectedAfter, currency))
+                                    .font(.subheadline.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(v.status.color)
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            Text(p.hasSufficientData ? "Drag chart to inspect" : "More history needed")
+                                .font(.caption2)
+                                .foregroundStyle(Theme.secondaryInk)
+                                .lineLimit(1)
+                        }
                     }
                     .padding(.horizontal, 10)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -895,9 +1006,32 @@ struct TimeMachineDashboardView: View {
                             y: .value("Balance", pt.balance),
                             series: .value("Series", "Committed")
                         )
-                        .foregroundStyle(p.lowestBalance < 0 ? Theme.negative : (p.payCycleStatus == .tight ? Theme.warning : Theme.cobalt))
+                        .foregroundStyle((p.lowestBalance < 0 ? Theme.negative : (p.payCycleStatus == .tight ? Theme.warning : Theme.cobalt)).opacity(hasPreview ? 0.35 : 1.0))
                         .lineStyle(StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
                         .interpolationMethod(.monotone)
+                    }
+
+                    // Buy Now? live preview line showing the balance drop across the projection window
+                    if let v = buyNowVerdict {
+                        ForEach(p.projectedPoints) { pt in
+                            let previewVal = pt.balance - v.amount
+                            LineMark(
+                                x: .value("Date", pt.date),
+                                y: .value("BuyNowPreview", previewVal),
+                                series: .value("Series", "BuyNowPreview")
+                            )
+                            .foregroundStyle(v.status.color)
+                            .lineStyle(StrokeStyle(lineWidth: 2.5, dash: [4, 3]))
+                            .interpolationMethod(.monotone)
+                        }
+                        if let lastPt = p.projectedPoints.last {
+                            PointMark(
+                                x: .value("Date", lastPt.date),
+                                y: .value("BuyNowEnd", lastPt.balance - v.amount)
+                            )
+                            .symbolSize(55)
+                            .foregroundStyle(v.status.color)
+                        }
                     }
 
                     // Today divider kept strictly inside the chart plot so it never overlaps the header
@@ -954,12 +1088,14 @@ struct TimeMachineDashboardView: View {
                     }
 
                     if let pt = scrubbedPoint {
+                        let dotY = pt.isActual ? pt.balance : (pt.balance - previewDrop)
+                        let dotColor = (hasPreview && !pt.isActual) ? (buyNowVerdict?.status.color ?? Theme.cobalt) : Theme.cobalt
                         RuleMark(x: .value("Selected", pt.date))
-                            .foregroundStyle(Theme.cobalt.opacity(0.55))
+                            .foregroundStyle(dotColor.opacity(0.55))
                             .lineStyle(StrokeStyle(lineWidth: 1.4))
-                        PointMark(x: .value("Selected", pt.date), y: .value("Balance", pt.balance))
+                        PointMark(x: .value("Selected", pt.date), y: .value("Balance", dotY))
                             .symbolSize(75)
-                            .foregroundStyle(Theme.cobalt)
+                            .foregroundStyle(dotColor)
                     }
                 }
                 .chartXScale(domain: minChartDate...maxChartDate)
@@ -1029,7 +1165,7 @@ struct TimeMachineDashboardView: View {
                         AxisGridLine().foregroundStyle(Theme.track)
                         AxisValueLabel {
                             if let d = v.as(Double.self) {
-                                Text(Money.short(d))
+                                Text(Money.shortSigned(d))
                             }
                         }
                     }
@@ -1047,7 +1183,15 @@ struct TimeMachineDashboardView: View {
                         Text("Actual").font(.caption2).foregroundStyle(Theme.secondaryInk)
                     }
                     HStack(spacing: 5) {
-                        Capsule().fill(Theme.cobalt).frame(width: 14, height: 3)
+                        Path { path in
+                            path.move(to: CGPoint(x: 0, y: 2))
+                            path.addLine(to: CGPoint(x: 16, y: 2))
+                        }
+                        .stroke(
+                            p.lowestBalance < 0 ? Theme.negative : (p.payCycleStatus == .tight ? Theme.warning : Theme.cobalt),
+                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [4, 3])
+                        )
+                        .frame(width: 16, height: 4)
                         Text("Committed").font(.caption2).foregroundStyle(Theme.secondaryInk)
                     }
                     if p.hasVariableBand {
@@ -1056,114 +1200,22 @@ struct TimeMachineDashboardView: View {
                             Text("Var. band").font(.caption2).foregroundStyle(Theme.secondaryInk)
                         }
                     }
+                    if let v = buyNowVerdict {
+                        HStack(spacing: 5) {
+                            Path { path in
+                                path.move(to: CGPoint(x: 0, y: 2))
+                                path.addLine(to: CGPoint(x: 16, y: 2))
+                            }
+                            .stroke(v.status.color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [3, 2.5]))
+                            .frame(width: 16, height: 4)
+                            Text("Buy Now").font(.caption2).foregroundStyle(v.status.color)
+                        }
+                    }
                     Spacer()
                 }
             }
         }
         .card()
-    }
-
-    // MARK: FALAK Insight Primary Card
-
-    private func falakInsightCard(_ insight: PrimaryForecastInsight, projection: FinancialProjectionResult) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                IconBadge(symbol: insight.isAIEnhanced ? "sparkles" : insight.severity.symbol, color: insight.severity.color, size: 32)
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Text("FALAK Insight")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(insight.severity.color)
-                        if loadingAI {
-                            ProgressView().scaleEffect(0.65)
-                        } else if insight.isAIEnhanced {
-                            Text("AI")
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Theme.cobalt.opacity(0.15), in: Capsule())
-                                .foregroundStyle(Theme.cobalt)
-                        }
-                    }
-                    Text(insight.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.ink)
-                }
-                Spacer()
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                insightLine("What", text: insight.what)
-                insightLine("Why", text: insight.why)
-                insightLine("When", text: insight.when)
-                insightLine("Next step", text: insight.action, highlight: true)
-            }
-        }
-        .card()
-    }
-
-    private func insightLine(_ label: String, text: String, highlight: Bool = false) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text(label)
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(highlight ? Theme.cobalt : Theme.secondaryInk)
-                .frame(width: 60, alignment: .leading)
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(highlight ? Theme.ink : Theme.secondaryInk)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    // MARK: Sub-features Inside Time Machine (Buy Now? & Saving Goal)
-
-    private var simulationsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Simulate Before You Decide")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Theme.secondaryInk)
-                .padding(.horizontal, 4)
-
-            HStack(spacing: 12) {
-                Button {
-                    onNavigate(.buyNow(amount: 0, name: ""))
-                } label: {
-                    VStack(alignment: .leading, spacing: 8) {
-                        IconBadge(symbol: "cart.badge.questionmark", color: Theme.cobalt, size: 36)
-                        Text("Buy Now?")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.ink)
-                        Text("Test a purchase against your budget, bills & goals")
-                            .font(.caption2)
-                            .foregroundStyle(Theme.secondaryInk)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .card(padding: 14)
-                }
-                .buttonStyle(PressableStyle())
-
-                Button {
-                    onNavigate(.savingGoal)
-                } label: {
-                    VStack(alignment: .leading, spacing: 8) {
-                        IconBadge(symbol: "target", color: Theme.positive, size: 36)
-                        Text("Saving Goal")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.ink)
-                        Text("Check if a goal is achievable in your timeframe")
-                            .font(.caption2)
-                            .foregroundStyle(Theme.secondaryInk)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .card(padding: 14)
-                }
-                .buttonStyle(PressableStyle())
-            }
-        }
     }
 
     // MARK: Interactive Upcoming Financial Events List

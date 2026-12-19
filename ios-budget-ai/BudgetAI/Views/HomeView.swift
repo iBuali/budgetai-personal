@@ -426,43 +426,91 @@ struct HomeView: View {
 
     private func safeCard(_ f: Finance) -> some View {
         let safe = f.safeToSpend
-        let totalPool = max(safe.spendable + f.monthExpenses, safe.spendable)
-        let safeRatio = totalPool > 0 ? min(max(safe.monthly / totalPool, 0), 1) : 0
-        let pct = Int((safeRatio * 100).rounded())
+        let progress = safe.dailyProgress
+        let isOver = safe.isShort || safe.isOverToday || progress >= 1.0
+        let isWarning = !isOver && progress >= 0.55
+        let statusText = isOver ? (safe.isShort ? "Short" : "Limit hit") : (isWarning ? "Getting close" : "On track")
+        let statusTint: Color = isOver ? Theme.negative : (isWarning ? Theme.warning : Theme.cobalt)
+        let spentText: String = {
+            let d = safe.spentToday >= 1000 ? 0 : (safe.spentToday >= 100 ? 1 : (safe.spentToday >= 10 ? 2 : Money.digits(currency)))
+            return Money.number(safe.spentToday, decimals: d)
+        }()
+
         return NavigationLink(value: HomeRoute.safe) {
-            HStack(spacing: 18) {
+            HStack(spacing: 16) {
                 ZStack {
-                    RingView(progress: safeRatio, lineWidth: 11, color: safe.isShort ? Theme.negative : Theme.cobalt)
-                    Text("\(pct)%")
-                        .font(.headline.monospacedDigit())
-                        .foregroundStyle(Theme.ink)
-                        .animatedNumber(Double(pct))
+                    DailySpendRingView(
+                        progress: progress,
+                        isShort: safe.isShort,
+                        lineWidth: 12
+                    )
+                    VStack(spacing: 1) {
+                        Text(isOver ? "OVER" : "SPENT")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .tracking(0.6)
+                            .foregroundStyle(isOver ? Theme.negative : Theme.secondaryInk)
+                        Text(spentText)
+                            .font(.system(size: 16, weight: .bold).monospacedDigit())
+                            .foregroundStyle(isOver ? Theme.negative : Theme.ink)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.55)
+                            .animatedNumber(safe.spentToday)
+                        Text(Money.symbol(currency))
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Theme.secondaryInk)
+                    }
+                    .padding(.horizontal, 14)
                 }
-                .frame(width: 86, height: 86)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Safe to spend today")
-                        .font(.headline)
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                    Text(Money.format(safe.daily, currency))
+                .frame(width: 96, height: 96)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text("Safe to spend today")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 2)
+                        Text(statusText)
+                            .font(.system(size: 10, weight: .bold))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(statusTint.opacity(0.14), in: Capsule())
+                            .foregroundStyle(statusTint)
+                    }
+
+                    Text(Money.format(safe.remainingToday, currency))
                         .font(.title2.bold().monospacedDigit())
-                        .foregroundStyle(safe.isShort ? Theme.negative : Theme.cobalt)
+                        .foregroundStyle(isOver ? Theme.negative : (isWarning ? Theme.warning : Theme.cobalt))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.75)
+                        .minimumScaleFactor(0.7)
                         .layoutPriority(1)
-                        .animatedNumber(safe.daily)
-                    Text("\(Money.format(safe.monthly, currency)) for the next \(safe.daysLeft) day\(safe.daysLeft == 1 ? "" : "s")")
-                        .font(.subheadline.monospacedDigit())
+                        .animatedNumber(safe.remainingToday)
+
+                    HStack(spacing: 5) {
+                        Text(Money.format(safe.monthly, currency))
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(Theme.ink)
+                        Text("total · \(safe.daysLeft) day\(safe.daysLeft == 1 ? "" : "s") left")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Theme.secondaryInk)
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+
+                    Text("Daily limit \(Money.format(safe.dailyLimit, currency))")
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(Theme.secondaryInk)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .animatedNumber(safe.monthly)
                 }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
-            .card()
+            .card(padding: 15)
         }
         .buttonStyle(PressableStyle())
     }

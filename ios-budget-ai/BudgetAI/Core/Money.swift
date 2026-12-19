@@ -214,6 +214,13 @@ enum Money {
         return number(v, decimals: 0)
     }
 
+    /// Short signed number for chart axes and readouts: "−12" / "1,148" / "4.2k"
+    static func shortSigned(_ value: Double) -> String {
+        let rounded = abs(value).rounded()
+        if value < 0 && rounded > 0 { return "−" + short(value) }
+        return short(value)
+    }
+
     static func parse(_ text: String) -> Double? {
         let cleaned = text.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces)
         return Double(cleaned)

@@ -157,6 +157,19 @@ struct InsightsView: View {
             .task(id: summaryKey) {
                 recomputeSummaryBadges()
             }
+            .onAppear {
+                if let route = appState.requestedInsightRoute {
+                    appState.requestedInsightRoute = nil
+                    path = NavigationPath()
+                    path.append(route)
+                }
+            }
+            .onChange(of: appState.requestedInsightRoute) { _, route in
+                guard let route else { return }
+                appState.requestedInsightRoute = nil
+                path = NavigationPath()
+                path.append(route)
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     DrawerMenuToolbarButtons()

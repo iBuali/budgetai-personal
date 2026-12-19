@@ -65,7 +65,7 @@ def main():
             '-derivedDataPath', build / 'DerivedData', '-archivePath', archive,
             '-resultBundlePath', result, 'archive', 'CODE_SIGNING_ALLOWED=NO',
             'CODE_SIGNING_REQUIRED=NO', 'CODE_SIGN_IDENTITY=', 'DEVELOPMENT_TEAM=',
-            f'PRODUCT_BUNDLE_IDENTIFIER={bundle}', 'IPHONEOS_DEPLOYMENT_TARGET=18.0',
+            f'FALAK_BUNDLE_ID={bundle}', 'IPHONEOS_DEPLOYMENT_TARGET=18.0',
             'ARCHS=arm64', 'ONLY_ACTIVE_ARCH=NO', 'SKIP_INSTALL=NO']
     run(args, 'archive.log')
     app = archive / 'Products/Applications/BudgetAI.app'

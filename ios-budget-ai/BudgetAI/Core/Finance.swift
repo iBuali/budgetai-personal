@@ -13,10 +13,24 @@ struct SafeToSpend {
     let savings: Double
     var liabilities: Double = 0
     let daysLeft: Int
+    var spentToday: Double = 0
 
     var monthly: Double { max(0, spendable - billsDue - essentials - savings - liabilities) }
     var daily: Double { daysLeft > 0 ? monthly / Double(daysLeft) : monthly }
     var isShort: Bool { spendable - billsDue - essentials - savings - liabilities < 0 }
+
+    /// Start-of-day pool so today's daily allowance remains stable while you spend throughout the day.
+    var startOfDayPool: Double { max(0, monthly + spentToday) }
+    /// Full allowance allocated for today before today's spending.
+    var dailyLimit: Double { daysLeft > 0 ? (startOfDayPool / Double(daysLeft)) : startOfDayPool }
+    /// Amount remaining to spend today (negative when overspent).
+    var remainingToday: Double { dailyLimit - spentToday }
+    /// Progress toward closing today's ring (0 = nothing spent, 1 = full daily limit spent, >1 = overspent).
+    var dailyProgress: Double {
+        if dailyLimit <= 0.0005 { return spentToday > 0.0005 ? 1.0 : 0.0 }
+        return max(0, spentToday / dailyLimit)
+    }
+    var isOverToday: Bool { remainingToday < -0.0005 }
 }
 
 struct MonthTotal: Identifiable {
@@ -269,9 +283,23 @@ struct Finance {
         }
     }
 
+    var spentToday: Double {
+        spendingTransactions.reduce(0.0) { total, tx in
+            guard cal.isDate(tx.date, inSameDayAs: now) else { return total }
+            return total + sharedExpenseOverlay.effectiveSpendingAmount(for: tx)
+        }
+    }
+
     var safeToSpend: SafeToSpend {
-        SafeToSpend(spendable: totalAssets, billsDue: billsDueRestOfMonth, essentials: essentialsRemaining,
-                    savings: savingsRemaining, liabilities: safeToSpendLiabilities, daysLeft: daysLeftInMonth)
+        SafeToSpend(
+            spendable: totalAssets,
+            billsDue: billsDueRestOfMonth,
+            essentials: essentialsRemaining,
+            savings: savingsRemaining,
+            liabilities: safeToSpendLiabilities,
+            daysLeft: daysLeftInMonth,
+            spentToday: spentToday
+        )
     }
 
     // MARK: Forecast

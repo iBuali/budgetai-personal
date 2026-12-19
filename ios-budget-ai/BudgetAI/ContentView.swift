@@ -12,6 +12,8 @@ final class AppState {
     var toast: String?
     var toastIsWarning = false
     var showAddTransaction = false
+    var requestedAddTransactionKind: EntryKind = .expense
+    var requestedInsightRoute: InsightRoute?
     var showPasteSMS = false
     var showDrawer = false
     var showNotifications = false
@@ -59,6 +61,15 @@ final class AppState {
 
         hasUnreadAlerts = activeAlerts.contains { !stateStore.isRead($0.id) }
 
+        WidgetSnapshotWriter.write(
+            fullFinance: fullFinance,
+            projection: projection,
+            alerts: activeAlerts,
+            unreadAlertCount: activeAlerts.filter { !stateStore.isRead($0.id) }.count,
+            wishlistItems: WishlistStore.shared.items,
+            currency: cur
+        )
+
         if AppSettings.insightsAlerts {
             Task { @MainActor in
                 await Notifier.notifyInsightsAlertsIfNeeded(activeAlerts)
@@ -69,6 +80,41 @@ final class AppState {
             Task { @MainActor in
                 _ = await WishlistPriceMonitor.checkSafeToSpendNotifications(finance: fullFinance, currency: cur)
             }
+        }
+    }
+
+    func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "falak" else { return }
+        let host = (url.host ?? "").lowercased()
+        switch host {
+        case "home":
+            tab = .home
+        case "add-expense":
+            requestedAddTransactionKind = .expense
+            showAddTransaction = true
+        case "add-income":
+            requestedAddTransactionKind = .income
+            showAddTransaction = true
+        case "time-machine":
+            tab = .insights
+            requestedInsightRoute = .timeMachine
+        case "wishlist":
+            tab = .insights
+            requestedInsightRoute = .wishlist
+        case "alerts":
+            tab = .insights
+            requestedInsightRoute = .alerts
+        case "bills":
+            tab = .insights
+            requestedInsightRoute = .bills
+        case "budgets":
+            tab = .budgets
+        case "accounts":
+            tab = .accounts
+        case "transactions":
+            tab = .transactions
+        default:
+            break
         }
     }
 
@@ -132,8 +178,13 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.3), value: onboarded)
-        .sheet(isPresented: $state.showAddTransaction) { AddTransactionSheet() }
+        .sheet(isPresented: $state.showAddTransaction) {
+            AddTransactionSheet(initialKind: state.requestedAddTransactionKind)
+        }
         .sheet(isPresented: $state.showPasteSMS) { PasteSMSSheet() }
+        .onOpenURL { url in
+            appState.handleDeepLink(url)
+        }
         .onAppear {
             if faceID { authenticate() } else { locked = false }
             Task { @MainActor in

@@ -13,6 +13,8 @@ struct WishlistDashboardView: View {
     @Query private var goals: [SavingsGoal]
     @Query(sort: \Bill.nextDueDate) private var bills: [Bill]
     @AppStorage(Keys.currency) private var currency = "BHD"
+    @AppStorage(Keys.cycleStartDay) private var cycleStartDay = 1
+    @AppStorage(Keys.timeMachineExcludedAccounts) private var excludedAccountsRaw = ""
 
     @State private var showAddSheet = false
     @State private var editingItem: WishlistItem? = nil
@@ -23,8 +25,35 @@ struct WishlistDashboardView: View {
     private let store = WishlistStore.shared
 
     var body: some View {
+        let _ = cycleStartDay
         let f = Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
         let projection = FinancialProjectionEngine.project(finance: f, period: .threeMonths, currency: currency)
+        let tmAccounts: [Account] = {
+            let excluded = AppSettings.timeMachineExcludedIDs(from: excludedAccountsRaw)
+            if UserDefaults.standard.string(forKey: Keys.timeMachineExcludedAccounts) != nil {
+                return accounts.filter { !excluded.contains($0.id) }
+            }
+            return FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts)
+        }()
+        let tmFinance = FinancialProjectionEngine.scopedFinance(
+            for: tmAccounts,
+            transactions: transactions,
+            accounts: accounts,
+            budgets: budgets,
+            goals: goals,
+            bills: bills
+        )
+        let tmVisaTxs = FinancialProjectionEngine.scopedVisaTransactions(
+            for: tmAccounts,
+            transactions: transactions,
+            accounts: accounts
+        )
+        let oneMonthProjection = FinancialProjectionEngine.project(
+            finance: tmFinance,
+            period: .oneMonth,
+            currency: currency,
+            visaTransactions: tmVisaTxs
+        )
         let sortedItems = store.items.sorted { lhs, rhs in
             if lhs.priority.sortRank != rhs.priority.sortRank {
                 return lhs.priority.sortRank < rhs.priority.sortRank
@@ -66,10 +95,13 @@ struct WishlistDashboardView: View {
 
                 ForEach(sortedItems) { item in
                     let eval = WishlistEvaluator.evaluate(item: item, finance: f, projection: projection, currency: currency)
+                    let quickVerdict = oneMonthProjection.hasSufficientData
+                        ? FinancialProjectionEngine.evaluateBuyNowQuick(amount: item.currentPrice, projection: oneMonthProjection, currency: currency)
+                        : nil
                     Button {
                         inspectingItem = item
                     } label: {
-                        wishlistRow(item: item, eval: eval)
+                        wishlistRow(item: item, eval: eval, buyNowVerdict: quickVerdict)
                     }
                     .buttonStyle(PressableStyle())
                     .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
@@ -143,23 +175,23 @@ struct WishlistDashboardView: View {
         .sheet(item: $inspectingItem) { item in
             let latest = store.items.first(where: { $0.id == item.id }) ?? item
             let eval = WishlistEvaluator.evaluate(item: latest, finance: f, projection: projection, currency: currency)
+            let quickVerdict = oneMonthProjection.hasSufficientData
+                ? FinancialProjectionEngine.evaluateBuyNowQuick(amount: latest.currentPrice, projection: oneMonthProjection, currency: currency)
+                : nil
             WishlistItemDetailSheet(
                 item: latest,
                 evaluation: eval,
+                buyNowVerdict: quickVerdict,
                 currency: currency,
                 onEdit: {
                     inspectingItem = nil
                     editingItem = latest
-                },
-                onSimulate: {
-                    inspectingItem = nil
-                    onSimulateBuyNow(latest.currentPrice, latest.name)
                 }
             )
         }
     }
 
-    private func wishlistRow(item: WishlistItem, eval: WishlistEvaluation) -> some View {
+    private func wishlistRow(item: WishlistItem, eval: WishlistEvaluation, buyNowVerdict: BuyNowQuickVerdict?) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 wishlistThumbnail(item: item, size: 52)
@@ -200,12 +232,14 @@ struct WishlistDashboardView: View {
             }
 
             HStack {
-                Text(eval.suitability.rawValue)
+                let badgeTitle = buyNowVerdict?.badgeTitle ?? eval.suitability.rawValue
+                let badgeColor = buyNowVerdict?.status.color ?? eval.suitability.status.color
+                Text(badgeTitle)
                     .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
-                    .background(eval.suitability.status.color.opacity(0.14), in: Capsule())
-                    .foregroundStyle(eval.suitability.status.color)
+                    .background(badgeColor.opacity(0.14), in: Capsule())
+                    .foregroundStyle(badgeColor)
                 if item.hasReachedTargetPrice {
                     Text("Target Reached")
                         .font(.caption2.weight(.semibold))
@@ -549,9 +583,9 @@ struct WishlistItemEditorSheet: View {
 private struct WishlistItemDetailSheet: View {
     let item: WishlistItem
     let evaluation: WishlistEvaluation
+    let buyNowVerdict: BuyNowQuickVerdict?
     let currency: String
     let onEdit: () -> Void
-    let onSimulate: () -> Void
 
     @Environment(\.dismiss) private var dismiss
 
@@ -575,9 +609,11 @@ private struct WishlistItemDetailSheet: View {
                         }
                         VStack(alignment: .leading, spacing: 4) {
                             Text(item.name).font(.headline).foregroundStyle(Theme.ink)
-                            Text(evaluation.suitability.rawValue)
+                            let statusTitle = buyNowVerdict?.badgeTitle ?? evaluation.suitability.rawValue
+                            let statusColor = buyNowVerdict?.status.color ?? evaluation.suitability.status.color
+                            Text(statusTitle)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(evaluation.suitability.status.color)
+                                .foregroundStyle(statusColor)
                         }
                     }
 
@@ -591,13 +627,50 @@ private struct WishlistItemDetailSheet: View {
                     LabeledContent("Priority", value: item.priority.rawValue)
                 }
 
-                Section("Financial Purchase Intelligence") {
-                    Text(evaluation.reason)
-                        .font(.subheadline)
-                        .foregroundStyle(Theme.ink)
-                    Text(evaluation.recommendation)
-                        .font(.caption)
-                        .foregroundStyle(Theme.secondaryInk)
+                if let v = buyNowVerdict {
+                    let vColor = v.status.color
+                    Section("Buy Now? · This Cycle") {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: v.status.symbol)
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(vColor)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(v.badgeTitle)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(vColor)
+                                Text(v.reason)
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.vertical, 2)
+
+                        LabeledContent("Expected on \(v.horizonEnd.formatted(.dateTime.day().month(.abbreviated)))") {
+                            Text(Money.format(v.expectedAfter, currency))
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .foregroundStyle(v.expectedAfter < -0.0005 ? Theme.negative : Theme.ink)
+                        }
+                        LabeledContent("Committed After") {
+                            Text(Money.format(v.committedAfter, currency))
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(v.committedAfter < -0.0005 ? Theme.negative : Theme.ink)
+                        }
+                        LabeledContent("Safe / day (\(v.daysUntilPayday)d left)") {
+                            Text(Money.format(v.safePerDayAfter, currency))
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(vColor)
+                        }
+                    }
+                } else {
+                    Section("Financial Purchase Intelligence") {
+                        Text(evaluation.reason)
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.ink)
+                        Text(evaluation.recommendation)
+                            .font(.caption)
+                            .foregroundStyle(Theme.secondaryInk)
+                    }
                 }
 
                 Section {
@@ -617,13 +690,6 @@ private struct WishlistItemDetailSheet: View {
                                     .foregroundStyle(Theme.cobalt)
                             }
                         }
-                    }
-                    Button {
-                        onSimulate()
-                    } label: {
-                        Label("Simulate in Buy Now?", systemImage: "cart.badge.questionmark")
-                            .fontWeight(.semibold)
-                            .foregroundStyle(Theme.cobalt)
                     }
                     Button {
                         onEdit()

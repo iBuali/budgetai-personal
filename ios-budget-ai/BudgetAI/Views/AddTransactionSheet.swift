@@ -7,6 +7,8 @@ enum EntryKind: String, CaseIterable, Identifiable {
 }
 
 struct AddTransactionSheet: View {
+    var initialKind: EntryKind = .expense
+
     @Environment(AppState.self) private var appState
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
@@ -14,6 +16,11 @@ struct AddTransactionSheet: View {
     @AppStorage(Keys.currency) private var currency = "BHD"
 
     @State private var kind: EntryKind = .expense
+
+    init(initialKind: EntryKind = .expense) {
+        self.initialKind = initialKind
+        _kind = State(initialValue: initialKind)
+    }
     @State private var amountText = ""
     @State private var merchant = ""
     @State private var category: SpendCategory = .other
