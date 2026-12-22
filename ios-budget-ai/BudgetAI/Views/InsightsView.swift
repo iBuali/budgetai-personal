@@ -24,12 +24,13 @@ struct InsightsView: View {
     @Query(sort: \Bill.nextDueDate) private var bills: [Bill]
     @AppStorage(Keys.currency) private var currency = "BHD"
     @AppStorage(Keys.timeMachineAccountIDs) private var timeMachineAccountIDsRaw = ""
+    @AppStorage(Keys.timeMachineExcludedAccounts) private var excludedAccountsRaw = ""
 
     private struct SummaryBadges: Equatable {
         var timeMachineBadge: String = "Waiting for more data"
         var timeMachineSeverity: SimulationStatus = .caution
         var wishlistBadge: String = "Add items"
-        var wishlistHasReady: Bool = false
+        var wishlistSeverity: SimulationStatus = .safe
         var alertsBadge: String = "All clear"
         var alertsUnreadCount: Int = 0
         var alertsHasCritical: Bool = false
@@ -53,20 +54,34 @@ struct InsightsView: View {
         hasher.combine(alertStateStore.dismissedIDs.count)
         hasher.combine(currency)
         hasher.combine(timeMachineAccountIDsRaw)
+        hasher.combine(excludedAccountsRaw)
         hasher.combine(appState.dataVersion)
         return hasher.finalize()
     }
 
     private func recomputeSummaryBadges() {
         let fullFinance = Finance(transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
-        let selectedAssets = FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts)
+        let selectedAssets: [Account] = {
+            let excluded = AppSettings.timeMachineExcludedIDs(from: excludedAccountsRaw)
+            if UserDefaults.standard.string(forKey: Keys.timeMachineExcludedAccounts) != nil {
+                return accounts.filter { !excluded.contains($0.id) }
+            }
+            return FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts)
+        }()
         let scopedFinance = !selectedAssets.isEmpty
             ? FinancialProjectionEngine.scopedFinance(for: selectedAssets, transactions: transactions, accounts: accounts, budgets: budgets, goals: goals, bills: bills)
             : fullFinance
         let visaTxs = !selectedAssets.isEmpty
             ? FinancialProjectionEngine.scopedVisaTransactions(for: selectedAssets, transactions: transactions, accounts: accounts)
             : []
-        let previewProjection = FinancialProjectionEngine.project(finance: scopedFinance, period: .oneMonth, currency: currency, visaTransactions: visaTxs)
+        let previewProjection = FinancialProjectionEngine.project(
+            finance: scopedFinance,
+            period: .oneMonth,
+            currency: currency,
+            visaTransactions: visaTxs,
+            excludedReviewIDs: SharedExpenseAdjustmentStore.shared.monitoredReviewTransactionIDs,
+            aiSeasonalEvents: InsightsAIService.cachedWeeklySeasonalPredictions()
+        )
         let activeAlerts = FinancialAlertsEngine.generate(
             finance: fullFinance,
             projection: previewProjection,
@@ -74,22 +89,50 @@ struct InsightsView: View {
             currency: currency
         ).filter { !alertStateStore.isDismissed($0.id) }
         let unreadAlertsCount = activeAlerts.filter { !alertStateStore.isRead($0.id) }.count
-        let readyWishlistCount = wishlistStore.items.filter { item in
-            let eval = WishlistEvaluator.evaluate(item: item, finance: fullFinance, projection: previewProjection, currency: currency)
-            return eval.suitability == .goodTimeToBuy || item.hasReachedTargetPrice
-        }.count
+
+        let expectedEnd = previewProjection.hasVariableBand
+            ? (previewProjection.projectedPoints.last?.expectedWithVariable ?? previewProjection.projectedEndBalance)
+            : previewProjection.projectedEndBalance
+        let hasReadyHistory = previewProjection.hasSufficientData && previewProjection.historyDaysCount >= 90
+
+        var safeCount = 0
+        var cautionCount = 0
+        var riskyCount = 0
+        for item in wishlistStore.items {
+            let verdict = FinancialProjectionEngine.evaluateBuyNowQuick(
+                amount: item.currentPrice,
+                projection: previewProjection,
+                currency: currency
+            )
+            switch verdict.status {
+            case .safe: safeCount += 1
+            case .caution: cautionCount += 1
+            case .risk: riskyCount += 1
+            }
+        }
+        let wishlistParts: [String] = [
+            safeCount > 0 ? "\(safeCount) safe" : nil,
+            cautionCount > 0 ? "\(cautionCount) caution" : nil,
+            riskyCount > 0 ? "\(riskyCount) not suitable" : nil
+        ].compactMap { $0 }
+        let wishlistBadgeText = wishlistStore.items.isEmpty ? "Add items" : wishlistParts.joined(separator: " · ")
+        let wishlistBadgeSeverity: SimulationStatus = {
+            if wishlistStore.items.isEmpty { return .safe }
+            if safeCount > 0 && riskyCount == 0 { return .safe }
+            if riskyCount > 0 && safeCount == 0 { return .risk }
+            if cautionCount > 0 { return .caution }
+            return .safe
+        }()
 
         badges = SummaryBadges(
-            timeMachineBadge: previewProjection.hasSufficientData
-                ? "Cycle: \(Money.format(previewProjection.projectedEndBalance, currency))"
+            timeMachineBadge: hasReadyHistory
+                ? "Expected: \(Money.format(expectedEnd, currency))"
                 : "Waiting for more data",
-            timeMachineSeverity: previewProjection.hasSufficientData
-                ? previewProjection.primaryInsight.severity
+            timeMachineSeverity: hasReadyHistory
+                ? (expectedEnd < 0 ? .risk : (previewProjection.payCycleStatus == .tight ? .caution : .safe))
                 : .caution,
-            wishlistBadge: wishlistStore.items.isEmpty
-                ? "Add items"
-                : (readyWishlistCount > 0 ? "\(readyWishlistCount) ready to buy" : "\(wishlistStore.items.count) tracked"),
-            wishlistHasReady: readyWishlistCount > 0,
+            wishlistBadge: wishlistBadgeText,
+            wishlistSeverity: wishlistBadgeSeverity,
             alertsBadge: unreadAlertsCount > 0
                 ? "\(unreadAlertsCount) unread"
                 : (activeAlerts.isEmpty ? "All clear" : "\(activeAlerts.count) active"),
@@ -129,7 +172,7 @@ struct InsightsView: View {
                             symbol: "heart.text.square.fill",
                             colors: [Color(hex: 0x0EA5A4), Color(hex: 0x22A565)],
                             badgeText: badges.wishlistBadge,
-                            badgeColor: badges.wishlistHasReady ? Theme.positive : Theme.cobalt
+                            badgeColor: wishlistStore.items.isEmpty ? Theme.cobalt : badges.wishlistSeverity.color
                         )
                     }
                     .buttonStyle(PressableStyle())
@@ -269,10 +312,6 @@ struct InsightsView: View {
                 .foregroundStyle(badgeColor)
 
                 Spacer()
-
-                Text("Open")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Theme.secondaryInk)
             }
         }
         .card(padding: 16)

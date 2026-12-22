@@ -27,6 +27,7 @@ struct TimeMachineDashboardView: View {
     @State private var excludedEventIDs: Set<String> = []
     @State private var scrubbedComparisonDay: Int? = nil
     @State private var buyNowAmountText: String = ""
+    @State private var aiSeasonalEvents: [FinancialProjectionEvent] = InsightsAIService.cachedWeeklySeasonalPredictions()
     @FocusState private var buyNowFocused: Bool
 
     private var buyNowAmount: Double {
@@ -76,7 +77,9 @@ struct TimeMachineDashboardView: View {
             period: period,
             currency: currency,
             visaTransactions: visaTransactions,
-            excludedEventIDs: excludedEventIDs
+            excludedEventIDs: excludedEventIDs,
+            excludedReviewIDs: SharedExpenseAdjustmentStore.shared.monitoredReviewTransactionIDs,
+            aiSeasonalEvents: aiSeasonalEvents
         )
         let graphGroups = FinancialProjectionEngine.groupEvents(
             projection.events,
@@ -98,8 +101,8 @@ struct TimeMachineDashboardView: View {
                 mainAccountBanner(selectedAccounts)
                 heroSummaryCard(projection, buyNowVerdict: buyNowVerdict)
                 projectionGraphCard(projection, graphGroups: graphGroups, buyNowVerdict: buyNowVerdict)
-                expenseComparisonCard(f, visaTransactions: visaTransactions)
                 upcomingEventsCard(projection, eventGroups: listGroups)
+                expenseComparisonCard(f, visaTransactions: visaTransactions)
                 if !projection.missingData.isEmpty || !projection.assumptions.isEmpty {
                     assumptionsCard(projection)
                 }
@@ -137,6 +140,10 @@ struct TimeMachineDashboardView: View {
             selectedDate = nil
             pinnedDate = nil
             pinnedGroupID = nil
+            let refreshed = await InsightsAIService.fetchWeeklySeasonalPredictionsIfDue()
+            if !Task.isCancelled && !refreshed.isEmpty {
+                aiSeasonalEvents = refreshed
+            }
         }
     }
 
@@ -231,21 +238,15 @@ struct TimeMachineDashboardView: View {
                     .padding(.vertical, 2)
                     .background(statusTint.opacity(0.14), in: Capsule())
                     .foregroundStyle(statusTint)
-                Text(uncertaintyShortLabel(p.uncertainty))
-                    .font(.caption2.weight(.semibold))
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Theme.track, in: Capsule())
-                    .foregroundStyle(Theme.secondaryInk)
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Projected on \(p.horizonEnd.formatted(.dateTime.day().month(.abbreviated)))")
+                    Text("Expected Balance Before Salary")
                         .font(.caption2)
                         .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                     Text(Money.format(projectedExpectedEnd, currency))
                         .font(.system(size: 26, weight: .bold).monospacedDigit())
                         .foregroundStyle(projectedExpectedEnd < 0 ? Theme.negative : Theme.ink)
@@ -256,16 +257,12 @@ struct TimeMachineDashboardView: View {
 
                 Spacer(minLength: 8)
 
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text("Safe / day · \(p.daysUntilPayday)d left")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(Theme.secondaryInk)
-                    Text(Money.format(p.safeToSpendPerDay, currency))
-                        .font(.headline.weight(.bold).monospacedDigit())
-                        .foregroundStyle(statusTint)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                }
+                Text("\(p.daysUntilPayday)d left")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Theme.secondaryInk)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Theme.track, in: Capsule())
             }
 
             if let rDate = p.runwayDate, let daysBefore = p.daysBeforePaydayWhenRunsOut {
@@ -328,39 +325,6 @@ struct TimeMachineDashboardView: View {
                         .foregroundStyle(p.committedOutflowsInWindow > 0.0005 ? Theme.negative : Theme.positive)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
-                }
-            }
-
-            if p.hasVariableBand {
-                HStack(spacing: 6) {
-                    Text("Variable Range")
-                        .font(.caption2)
-                        .foregroundStyle(Theme.secondaryInk)
-                    Spacer()
-                    HStack(spacing: 0) {
-                        Text(Money.format(p.bandLowEndBalance, currency))
-                            .foregroundStyle(p.bandLowEndBalance < -0.0005 ? Theme.negative : Theme.cobalt)
-                        Text(" – ")
-                            .foregroundStyle(Theme.secondaryInk)
-                        Text(Money.format(p.bandHighEndBalance, currency))
-                            .foregroundStyle(p.bandHighEndBalance < -0.0005 ? Theme.negative : Theme.cobalt)
-                    }
-                    .font(.caption.weight(.bold).monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                }
-            }
-
-            if p.remainingEssentialBudgets > 0.005 {
-                HStack(spacing: 6) {
-                    Text("After Essential Budgets")
-                        .font(.caption2)
-                        .foregroundStyle(Theme.secondaryInk)
-                    Spacer()
-                    Text(Money.format(p.projectedEndAfterBudgets, currency))
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(p.projectedEndAfterBudgets < 0 ? Theme.negative : Theme.cobalt)
-                        .lineLimit(1)
                 }
             }
 
@@ -441,14 +405,6 @@ struct TimeMachineDashboardView: View {
         }
         .card(padding: 13)
         .animation(.snappy(duration: 0.2), value: buyNowVerdict?.status)
-    }
-
-    private func uncertaintyShortLabel(_ u: ProjectionUncertainty) -> String {
-        switch u {
-        case .low: return "High conf."
-        case .medium: return "Moderate"
-        case .high: return "Low data"
-        }
     }
 
     private func statusColor(_ status: PayCycleStatus) -> Color {
@@ -710,13 +666,12 @@ struct TimeMachineDashboardView: View {
         }()
         let hoveredPrimary = hoveredGroups.first
 
-        let allPoints = p.actualPoints + p.projectedPoints
-        let baseMinCandidates = allPoints.flatMap { [$0.balance, $0.bandLow, $0.bandHigh] }
-        let previewMinCandidates = hasPreview
-            ? p.projectedPoints.flatMap { [$0.balance - previewDrop, $0.bandLow - previewDrop] }
-            : []
-        let rawYMin = (baseMinCandidates + previewMinCandidates).min() ?? 0
-        let rawYMax = baseMinCandidates.max() ?? 100
+        let actualValues = p.actualPoints.map(\.balance)
+        let expectedValues = p.projectedPoints.map { p.hasVariableBand ? $0.expectedWithVariable : $0.balance }
+        let previewValues = hasPreview ? expectedValues.map { $0 - previewDrop } : []
+        let baseAll = actualValues + expectedValues
+        let rawYMin = (baseAll + previewValues).min() ?? 0
+        let rawYMax = baseAll.max() ?? 100
         let rawSpread = rawYMax - rawYMin
         let minPad = max(10.0, max(abs(rawYMax), abs(rawYMin)) * 0.08)
         let includeZero = rawYMin <= 0 || (rawSpread > 1 && rawYMin < (rawYMax * 0.25))
@@ -755,51 +710,39 @@ struct TimeMachineDashboardView: View {
             ZStack(alignment: .leading) {
                 if let pt = scrubbedPoint {
                     let drop = pt.isActual ? 0 : previewDrop
-                    let shownBalance = pt.balance - drop
-                    let shownExpected = pt.expectedWithVariable - drop
-                    let shownLow = pt.bandLow - drop
-                    let shownHigh = pt.bandHigh - drop
+                    let baseVal = pt.isActual ? pt.balance : (p.hasVariableBand ? pt.expectedWithVariable : pt.balance)
+                    let shownVal = baseVal - drop
+                    let labelText: String = {
+                        if isSalaryStartPoint { return "Starting Balance" }
+                        if pt.isActual { return "Actual Balance" }
+                        return hasPreview ? "After Buy Now" : "Expected Balance"
+                    }()
+                    let valueColor: Color = {
+                        if shownVal < 0 { return Theme.negative }
+                        if hasPreview && !pt.isActual { return buyNowVerdict?.status.color ?? Theme.cobalt }
+                        return pt.isActual ? Theme.ink : Theme.cobalt
+                    }()
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(isSalaryStartPoint ? "Starting Balance" : (pt.isActual ? "Actual Balance" : (hasPreview ? "After Buy Now" : "Committed")))
+                            Text(labelText)
                                 .font(.caption2)
                                 .foregroundStyle(Theme.secondaryInk)
-                            Text(Money.format(shownBalance, currency))
+                            Text(Money.format(shownVal, currency))
                                 .font(.subheadline.weight(.bold).monospacedDigit())
-                                .foregroundStyle(shownBalance < 0 ? Theme.negative : (hasPreview && !pt.isActual ? (buyNowVerdict?.status.color ?? Theme.ink) : Theme.ink))
+                                .foregroundStyle(valueColor)
                                 .lineLimit(1)
                         }
-                        if !pt.isActual && p.hasVariableBand {
-                            Divider().frame(height: 24)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Expected w/ spending")
-                                    .font(.caption2)
+                        Spacer()
+                        if let hovered = hoveredPrimary, !pt.isActual {
+                            HStack(spacing: 4) {
+                                Image(systemName: hovered.symbol)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(eventColor(hovered.primaryKind))
+                                Text(hovered.title)
+                                    .font(.caption2.weight(.semibold))
                                     .foregroundStyle(Theme.secondaryInk)
-                                Text(Money.format(shownExpected, currency))
-                                    .font(.subheadline.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(shownExpected < 0 ? Theme.negative : Theme.cobalt)
                                     .lineLimit(1)
                             }
-                            if abs(shownHigh - shownLow) > 0.01 {
-                                Spacer(minLength: 4)
-                                VStack(alignment: .trailing, spacing: 2) {
-                                    Text("Range")
-                                        .font(.caption2)
-                                        .foregroundStyle(Theme.secondaryInk)
-                                    HStack(spacing: 0) {
-                                        Text(Money.shortSigned(shownLow))
-                                            .foregroundStyle(shownLow.rounded() < 0 ? Theme.negative : Theme.secondaryInk)
-                                        Text("–")
-                                            .foregroundStyle(Theme.secondaryInk)
-                                        Text(Money.shortSigned(shownHigh))
-                                            .foregroundStyle(shownHigh.rounded() < 0 ? Theme.negative : Theme.secondaryInk)
-                                    }
-                                    .font(.caption.weight(.semibold).monospacedDigit())
-                                    .lineLimit(1)
-                                }
-                            }
-                        } else {
-                            Spacer()
                         }
                     }
                     .padding(.horizontal, 10)
@@ -809,20 +752,36 @@ struct TimeMachineDashboardView: View {
                     let eventNames = hoveredGroups
                         .flatMap(\.events)
                         .map(\.title)
-                    let displayName = eventNames.isEmpty ? hovered.title : eventNames.prefix(3).joined(separator: ", ")
-                    HStack(spacing: 6) {
-                        Image(systemName: hovered.symbol)
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(eventColor(hovered.primaryKind))
-                        Text("\(displayName) · \(hovered.dateLabel)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.cobalt)
-                            .lineLimit(1)
-                        Spacer()
+                    let displayName = eventNames.isEmpty ? hovered.title : eventNames.prefix(2).joined(separator: ", ")
+                    Button {
+                        selectedGroup = hovered
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: hovered.symbol)
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(eventColor(hovered.primaryKind))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(displayName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(1)
+                                Text("\(hovered.dateLabel) · Tap for details")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if hovered.totalAmount > 0 {
+                                Text(Money.format(hovered.totalSignedImpact != 0 ? hovered.totalSignedImpact : hovered.totalAmount, currency, signed: hovered.totalSignedImpact != 0))
+                                    .font(.caption.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(hovered.totalSignedImpact > 0 ? Theme.positive : Theme.negative)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .background(Theme.track.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                    .padding(.horizontal, 10)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .background(Theme.track.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .buttonStyle(.plain)
                 } else {
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -859,65 +818,7 @@ struct TimeMachineDashboardView: View {
             }
             .frame(height: 50)
 
-            if !hoveredGroups.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(hoveredGroups) { grp in
-                            let itemNames = grp.events.map(\.title).joined(separator: " · ")
-                            Button {
-                                selectedGroup = grp
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: grp.symbol)
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(eventColor(grp.primaryKind))
-                                    Text(itemNames.isEmpty ? grp.title : itemNames)
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(Theme.ink)
-                                        .lineLimit(1)
-                                    if grp.totalAmount > 0 {
-                                        Text(Money.format(grp.totalSignedImpact != 0 ? grp.totalSignedImpact : grp.totalAmount, currency, signed: grp.totalSignedImpact != 0))
-                                            .font(.caption2.weight(.bold).monospacedDigit())
-                                            .foregroundStyle(grp.totalSignedImpact > 0 ? Theme.positive : Theme.negative)
-                                    }
-                                }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(
-                                    (pinnedGroupID == grp.id ? Theme.cobalt.opacity(0.16) : Theme.track.opacity(0.65)),
-                                    in: Capsule()
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                if selectedDate == nil, pinnedGroupID != nil, let primary = hoveredPrimary {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(primary.events.prefix(3)) { ev in
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text("• \(ev.title)")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(Theme.ink)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                Text(Money.format(ev.signedImpact != 0 ? ev.signedImpact : ev.amount, currency, signed: ev.signedImpact != 0))
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(ev.signedImpact > 0 ? Theme.positive : Theme.negative)
-                            }
-                            Text(ev.explanation)
-                                .font(.caption2)
-                                .foregroundStyle(Theme.secondaryInk)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(10)
-                    .background(Theme.track.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-            }
-
-            if !p.hasSufficientData {
+            if !p.hasSufficientData || p.historyDaysCount < 90 {
                 VStack(spacing: 8) {
                     Image(systemName: "chart.xyaxis.line")
                         .font(.title2)
@@ -925,7 +826,9 @@ struct TimeMachineDashboardView: View {
                     Text("Waiting for more data")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(Theme.ink)
-                    Text("Add at least 7 days of transactions, bills, or savings goals to see your projected balance.")
+                    Text(p.historyDaysCount < 90
+                         ? "Time Machine requires 90 days of transaction history for accurate forecasting (\(p.historyDaysCount)/90 days recorded)."
+                         : "Add transactions, bills, or savings goals to see your projected balance.")
                         .font(.caption)
                         .foregroundStyle(Theme.secondaryInk)
                         .multilineTextAlignment(.center)
@@ -946,54 +849,33 @@ struct TimeMachineDashboardView: View {
                         .interpolationMethod(.monotone)
                     }
 
-                    // Shaded variable spending band (25th-75th percentile, weekday-aware) when sufficient history exists
-                    if p.hasVariableBand {
-                        ForEach(p.projectedPoints) { pt in
-                            AreaMark(
-                                x: .value("Date", pt.date),
-                                yStart: .value("BandLow", max(yMin, min(yMax, pt.bandLow))),
-                                yEnd: .value("BandHigh", max(yMin, min(yMax, pt.bandHigh))),
-                                series: .value("AreaSeries", "VarBand")
-                            )
-                            .foregroundStyle(Theme.cobalt.opacity(0.14))
-                            .interpolationMethod(.monotone)
-
-                            LineMark(
-                                x: .value("Date", pt.date),
-                                y: .value("ExpectedVariable", pt.expectedWithVariable),
-                                series: .value("Series", "ExpectedVariable")
-                            )
-                            .foregroundStyle(Theme.cobalt.opacity(0.5))
-                            .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [2, 3]))
-                            .interpolationMethod(.monotone)
-                        }
-                    }
-
-                    // Committed projected balance area + shortfall zone + dashed line
+                    // Wavy Expected Balance line (90-day day-of-week + cycle-week rhythm + events & holidays)
+                    let expectedColor: Color = (p.lowestBalance < 0 || (p.hasVariableBand && (p.projectedPoints.last?.expectedWithVariable ?? p.projectedEndBalance) < 0))
+                        ? Theme.negative
+                        : (p.payCycleStatus == .tight ? Theme.warning : Theme.cobalt)
                     ForEach(p.projectedPoints) { pt in
-                        if !p.hasVariableBand {
-                            let fillFloor = max(0, yMin)
-                            let fillCeiling = max(fillFloor, min(yMax, pt.balance))
-                            AreaMark(
-                                x: .value("Date", pt.date),
-                                yStart: .value("CommittedStart", fillFloor),
-                                yEnd: .value("CommittedEnd", fillCeiling),
-                                series: .value("AreaSeries", "CommittedFill")
+                        let val = p.hasVariableBand ? pt.expectedWithVariable : pt.balance
+                        let fillFloor = max(0, yMin)
+                        let fillCeiling = max(fillFloor, min(yMax, val))
+                        AreaMark(
+                            x: .value("Date", pt.date),
+                            yStart: .value("ExpStart", fillFloor),
+                            yEnd: .value("ExpEnd", fillCeiling),
+                            series: .value("AreaSeries", "ExpectedFill")
+                        )
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [expectedColor.opacity(hasPreview ? 0.08 : 0.14), expectedColor.opacity(0.01)],
+                                startPoint: .top,
+                                endPoint: .bottom
                             )
-                            .foregroundStyle(
-                                LinearGradient(
-                                    colors: [Theme.cobalt.opacity(0.20), Theme.cobalt.opacity(0.01)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-                            .interpolationMethod(.monotone)
-                        }
+                        )
+                        .interpolationMethod(.monotone)
 
-                        if p.lowestBalance < 0 {
+                        if val < 0 {
                             AreaMark(
                                 x: .value("Date", pt.date),
-                                yStart: .value("DeficitStart", max(yMin, min(0, pt.balance))),
+                                yStart: .value("DeficitStart", max(yMin, min(0, val))),
                                 yEnd: .value("DeficitEnd", min(yMax, 0)),
                                 series: .value("AreaSeries", "ShortfallZone")
                             )
@@ -1003,31 +885,33 @@ struct TimeMachineDashboardView: View {
 
                         LineMark(
                             x: .value("Date", pt.date),
-                            y: .value("Balance", pt.balance),
-                            series: .value("Series", "Committed")
+                            y: .value("ExpectedBalance", val),
+                            series: .value("Series", "ExpectedBalance")
                         )
-                        .foregroundStyle((p.lowestBalance < 0 ? Theme.negative : (p.payCycleStatus == .tight ? Theme.warning : Theme.cobalt)).opacity(hasPreview ? 0.35 : 1.0))
-                        .lineStyle(StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
+                        .foregroundStyle(expectedColor.opacity(hasPreview ? 0.40 : 1.0))
+                        .lineStyle(StrokeStyle(lineWidth: 2.4, lineCap: .round, dash: [3, 3]))
                         .interpolationMethod(.monotone)
                     }
 
-                    // Buy Now? live preview line showing the balance drop across the projection window
+                    // Buy Now? live preview line mirroring Expected Balance waves shifted down by the entered amount
                     if let v = buyNowVerdict {
                         ForEach(p.projectedPoints) { pt in
-                            let previewVal = pt.balance - v.amount
+                            let baseVal = p.hasVariableBand ? pt.expectedWithVariable : pt.balance
+                            let previewVal = baseVal - v.amount
                             LineMark(
                                 x: .value("Date", pt.date),
                                 y: .value("BuyNowPreview", previewVal),
                                 series: .value("Series", "BuyNowPreview")
                             )
                             .foregroundStyle(v.status.color)
-                            .lineStyle(StrokeStyle(lineWidth: 2.5, dash: [4, 3]))
+                            .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [5, 3]))
                             .interpolationMethod(.monotone)
                         }
                         if let lastPt = p.projectedPoints.last {
+                            let lastBase = p.hasVariableBand ? lastPt.expectedWithVariable : lastPt.balance
                             PointMark(
                                 x: .value("Date", lastPt.date),
-                                y: .value("BuyNowEnd", lastPt.balance - v.amount)
+                                y: .value("BuyNowEnd", lastBase - v.amount)
                             )
                             .symbolSize(55)
                             .foregroundStyle(v.status.color)
@@ -1061,13 +945,27 @@ struct TimeMachineDashboardView: View {
                             .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
                     }
 
-                    // Separate category icons plotted on the projected curve (daily obligations & holidays)
+                    // Separate category icons plotted on the Expected Balance curve with vertical/horizontal stagger
+                    let daySlotCounts: [String: [String]] = {
+                        var map: [String: [String]] = [:]
+                        for grp in markerGroups {
+                            let key = "\(Int(Calendar.current.startOfDay(for: grp.bucketDate).timeIntervalSince1970 / 86_400))"
+                            map[key, default: []].append(grp.id)
+                        }
+                        return map
+                    }()
                     ForEach(markerGroups) { grp in
                         let isHighlighted = hoveredGroups.contains(where: { $0.id == grp.id })
+                        let dayKey = "\(Int(Calendar.current.startOfDay(for: grp.bucketDate).timeIntervalSince1970 / 86_400))"
+                        let siblings = daySlotCounts[dayKey] ?? [grp.id]
+                        let slotIdx = siblings.firstIndex(of: grp.id) ?? 0
+                        let xOffset: CGFloat = siblings.count > 1 ? CGFloat(slotIdx % 2 == 0 ? -9 : 9) : 0
+                        let yOffset: CGFloat = CGFloat(slotIdx) * -18
                         if let nearest = p.projectedPoints.min(by: { abs($0.date.timeIntervalSince(grp.bucketDate)) < abs($1.date.timeIntervalSince(grp.bucketDate)) }) {
+                            let markerY = p.hasVariableBand ? nearest.expectedWithVariable : nearest.balance
                             PointMark(
                                 x: .value("Date", grp.bucketDate),
-                                y: .value("Balance", nearest.balance)
+                                y: .value("ExpectedBalance", markerY)
                             )
                             .symbol {
                                 ZStack {
@@ -1075,20 +973,22 @@ struct TimeMachineDashboardView: View {
                                         .fill(eventColor(grp.primaryKind))
                                         .frame(width: isHighlighted ? 26 : 22, height: isHighlighted ? 26 : 22)
                                         .overlay(
-                                            Circle().stroke(Color.white.opacity(isHighlighted ? 0.95 : 0), lineWidth: 2)
+                                            Circle().stroke(Color.white, lineWidth: isHighlighted ? 2.6 : 2.0)
                                         )
-                                        .shadow(color: .black.opacity(isHighlighted ? 0.28 : 0.15), radius: isHighlighted ? 4 : 2, y: 1)
+                                        .shadow(color: .black.opacity(isHighlighted ? 0.36 : 0.24), radius: isHighlighted ? 5 : 3, y: 1.5)
                                     Image(systemName: grp.symbol)
                                         .font(.system(size: isHighlighted ? 11 : 10, weight: .bold))
                                         .foregroundStyle(.white)
                                 }
+                                .offset(x: xOffset, y: yOffset)
                                 .animation(.snappy(duration: 0.16), value: isHighlighted)
                             }
                         }
                     }
 
                     if let pt = scrubbedPoint {
-                        let dotY = pt.isActual ? pt.balance : (pt.balance - previewDrop)
+                        let baseDotY = pt.isActual ? pt.balance : (p.hasVariableBand ? pt.expectedWithVariable : pt.balance)
+                        let dotY = pt.isActual ? baseDotY : (baseDotY - previewDrop)
                         let dotColor = (hasPreview && !pt.isActual) ? (buyNowVerdict?.status.color ?? Theme.cobalt) : Theme.cobalt
                         RuleMark(x: .value("Selected", pt.date))
                             .foregroundStyle(dotColor.opacity(0.55))
@@ -1128,7 +1028,7 @@ struct TimeMachineDashboardView: View {
                                                 guard let nearest = p.projectedPoints.min(by: {
                                                     abs($0.date.timeIntervalSince(grp.bucketDate)) < abs($1.date.timeIntervalSince(grp.bucketDate))
                                                 }),
-                                                let pos = proxy.position(for: (x: grp.bucketDate, y: nearest.balance)) else {
+                                                let pos = proxy.position(for: (x: grp.bucketDate, y: p.hasVariableBand ? nearest.expectedWithVariable : nearest.balance)) else {
                                                     continue
                                                 }
                                                 let dist = hypot(tapX - pos.x, tapY - pos.y)
@@ -1176,7 +1076,7 @@ struct TimeMachineDashboardView: View {
                 .frame(height: 235)
                 .clipped()
 
-                // Legend distinguishing Actual, Committed, and Variable Band
+                // Legend distinguishing Actual, Expected Balance, and Buy Now preview
                 HStack(spacing: 12) {
                     HStack(spacing: 5) {
                         Capsule().fill(Theme.ink).frame(width: 14, height: 3)
@@ -1188,17 +1088,13 @@ struct TimeMachineDashboardView: View {
                             path.addLine(to: CGPoint(x: 16, y: 2))
                         }
                         .stroke(
-                            p.lowestBalance < 0 ? Theme.negative : (p.payCycleStatus == .tight ? Theme.warning : Theme.cobalt),
-                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [4, 3])
+                            (p.lowestBalance < 0 || (p.hasVariableBand && (p.projectedPoints.last?.expectedWithVariable ?? p.projectedEndBalance) < 0))
+                                ? Theme.negative
+                                : (p.payCycleStatus == .tight ? Theme.warning : Theme.cobalt),
+                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [2.5, 3])
                         )
                         .frame(width: 16, height: 4)
-                        Text("Committed").font(.caption2).foregroundStyle(Theme.secondaryInk)
-                    }
-                    if p.hasVariableBand {
-                        HStack(spacing: 5) {
-                            RoundedRectangle(cornerRadius: 2).fill(Theme.cobalt.opacity(0.25)).frame(width: 12, height: 8)
-                            Text("Var. band").font(.caption2).foregroundStyle(Theme.secondaryInk)
-                        }
+                        Text("Expected Balance").font(.caption2).foregroundStyle(Theme.secondaryInk)
                     }
                     if let v = buyNowVerdict {
                         HStack(spacing: 5) {
@@ -1206,7 +1102,7 @@ struct TimeMachineDashboardView: View {
                                 path.move(to: CGPoint(x: 0, y: 2))
                                 path.addLine(to: CGPoint(x: 16, y: 2))
                             }
-                            .stroke(v.status.color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [3, 2.5]))
+                            .stroke(v.status.color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [4, 2.5]))
                             .frame(width: 16, height: 4)
                             Text("Buy Now").font(.caption2).foregroundStyle(v.status.color)
                         }
@@ -1221,28 +1117,14 @@ struct TimeMachineDashboardView: View {
     // MARK: Interactive Upcoming Financial Events List
 
     private func upcomingEventsCard(_ p: FinancialProjectionResult, eventGroups: [FinancialEventGroup]) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Upcoming Financial Events")
-                        .font(.headline)
-                        .foregroundStyle(Theme.ink)
-                    Text("Remaining obligations grouped per day")
-                        .font(.caption2)
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 10) {
+                if eventGroups.isEmpty {
+                    Text("No scheduled bills, installments, or upcoming events found for this account in this period.")
+                        .font(.caption)
                         .foregroundStyle(Theme.secondaryInk)
-                }
-                Spacer()
-                Text("\(eventGroups.count)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.secondaryInk)
-            }
-
-            if eventGroups.isEmpty {
-                Text("No scheduled bills, installments, or upcoming events found for this account in this period.")
-                    .font(.caption)
-                    .foregroundStyle(Theme.secondaryInk)
-            } else {
-                ForEach(eventGroups.prefix(15)) { grp in
+                } else {
+                    ForEach(eventGroups.prefix(15)) { grp in
                     let groupIDs = grp.events.map(\.id)
                     let isGroupPaused = !groupIDs.isEmpty && groupIDs.allSatisfy { excludedEventIDs.contains($0) }
                     HStack(spacing: 10) {
@@ -1319,7 +1201,24 @@ struct TimeMachineDashboardView: View {
                     .padding(.vertical, 2)
                 }
             }
+            }
+            .padding(.top, 8)
+        } label: {
+            HStack {
+                Text("Upcoming Financial Events")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                Spacer()
+                Text("\(eventGroups.count)")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Theme.secondaryInk)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Theme.track, in: Capsule())
+            }
         }
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(Theme.ink)
         .card()
     }
 

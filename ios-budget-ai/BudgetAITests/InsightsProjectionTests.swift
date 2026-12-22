@@ -743,7 +743,8 @@ struct InsightsProjectionTests {
         )
 
         let comp = FinancialProjectionEngine.monthlyExpenseComparison(finance: finance, currency: "BHD")
-        let expected = 26.598 + 616.610 + 0.100 + 3.200 + 100.0
+        // Excludes Visa transfer (616.610) & internal transfer (0.100); computes Expenses + Transfer Out - Transfer In.
+        let expected = 26.598 + 3.200 + 100.0 - 40.0
         #expect(abs(comp.thisMonthTotalSoFar - expected) < 0.001)
     }
 

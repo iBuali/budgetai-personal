@@ -429,25 +429,23 @@ struct HomeView: View {
         let progress = safe.dailyProgress
         let isOver = safe.isShort || safe.isOverToday || progress >= 1.0
         let isWarning = !isOver && progress >= 0.55
-        let statusText = isOver ? (safe.isShort ? "Short" : "Limit hit") : (isWarning ? "Getting close" : "On track")
-        let statusTint: Color = isOver ? Theme.negative : (isWarning ? Theme.warning : Theme.cobalt)
         let spentText: String = {
-            let d = safe.spentToday >= 1000 ? 0 : (safe.spentToday >= 100 ? 1 : (safe.spentToday >= 10 ? 2 : Money.digits(currency)))
+            let d = safe.spentToday >= 1000 ? 0 : (safe.spentToday >= 100 ? 1 : Money.digits(currency))
             return Money.number(safe.spentToday, decimals: d)
         }()
 
         return NavigationLink(value: HomeRoute.safe) {
-            HStack(spacing: 16) {
+            HStack(spacing: 18) {
                 ZStack {
                     DailySpendRingView(
                         progress: progress,
                         isShort: safe.isShort,
-                        lineWidth: 12
+                        lineWidth: 11
                     )
                     VStack(spacing: 1) {
                         Text(isOver ? "OVER" : "SPENT")
                             .font(.system(size: 8.5, weight: .bold))
-                            .tracking(0.6)
+                            .tracking(0.8)
                             .foregroundStyle(isOver ? Theme.negative : Theme.secondaryInk)
                         Text(spentText)
                             .font(.system(size: 16, weight: .bold).monospacedDigit())
@@ -461,56 +459,35 @@ struct HomeView: View {
                     }
                     .padding(.horizontal, 14)
                 }
-                .frame(width: 96, height: 96)
+                .frame(width: 98, height: 98)
 
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        Text("Safe to spend today")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.ink)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Spacer(minLength: 2)
-                        Text(statusText)
-                            .font(.system(size: 10, weight: .bold))
-                            .lineLimit(1)
-                            .fixedSize()
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(statusTint.opacity(0.14), in: Capsule())
-                            .foregroundStyle(statusTint)
-                    }
+                    Text("Safe to spend today")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
 
                     Text(Money.format(safe.remainingToday, currency))
-                        .font(.title2.bold().monospacedDigit())
+                        .font(.system(size: 26, weight: .bold).monospacedDigit())
                         .foregroundStyle(isOver ? Theme.negative : (isWarning ? Theme.warning : Theme.cobalt))
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .layoutPriority(1)
                         .animatedNumber(safe.remainingToday)
 
-                    HStack(spacing: 5) {
-                        Text(Money.format(safe.monthly, currency))
-                            .font(.caption.weight(.bold).monospacedDigit())
-                            .foregroundStyle(Theme.ink)
-                        Text("total · \(safe.daysLeft) day\(safe.daysLeft == 1 ? "" : "s") left")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(Theme.secondaryInk)
-                    }
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-
-                    Text("Daily limit \(Money.format(safe.dailyLimit, currency))")
+                    Text("Today limit \(Money.format(safe.dailyLimit, currency))")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(Theme.secondaryInk)
                         .lineLimit(1)
                 }
 
+                Spacer(minLength: 0)
+
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
-            .card(padding: 15)
+            .card(padding: 16)
         }
         .buttonStyle(PressableStyle())
     }

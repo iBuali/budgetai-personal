@@ -43,14 +43,28 @@ final class AppState {
 
         let fullFinance = Finance(transactions: txs, accounts: accounts, budgets: budgets, goals: gls, bills: bills)
         let cur = AppSettings.currency
-        let selectedAssets = FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts)
+        let selectedAssets: [Account] = {
+            let excludedRaw = UserDefaults.standard.string(forKey: Keys.timeMachineExcludedAccounts)
+            if let excludedRaw {
+                let excluded = AppSettings.timeMachineExcludedIDs(from: excludedRaw)
+                return accounts.filter { !excluded.contains($0.id) }
+            }
+            return FinancialProjectionEngine.resolveTimeMachineAccounts(from: accounts)
+        }()
         let scopedFinance = !selectedAssets.isEmpty
             ? FinancialProjectionEngine.scopedFinance(for: selectedAssets, transactions: txs, accounts: accounts, budgets: budgets, goals: gls, bills: bills)
             : fullFinance
         let visaTxs = !selectedAssets.isEmpty
             ? FinancialProjectionEngine.scopedVisaTransactions(for: selectedAssets, transactions: txs, accounts: accounts)
             : []
-        let projection = FinancialProjectionEngine.project(finance: scopedFinance, period: .oneMonth, currency: cur, visaTransactions: visaTxs)
+        let projection = FinancialProjectionEngine.project(
+            finance: scopedFinance,
+            period: .oneMonth,
+            currency: cur,
+            visaTransactions: visaTxs,
+            excludedReviewIDs: SharedExpenseAdjustmentStore.shared.monitoredReviewTransactionIDs,
+            aiSeasonalEvents: InsightsAIService.cachedWeeklySeasonalPredictions()
+        )
         let stateStore = FinancialAlertStateStore.shared
         let activeAlerts = FinancialAlertsEngine.generate(
             finance: fullFinance,
@@ -202,8 +216,14 @@ struct RootView: View {
                 appState.refreshAlerts(context: context)
             }
         }
+        .onChange(of: appState.dataVersion) { _, _ in
+            appState.refreshAlerts(context: context)
+        }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background && faceID { locked = true }
+            if phase == .background {
+                if faceID { locked = true }
+                appState.refreshAlerts(context: context)
+            }
             if phase == .active {
                 if faceID && locked { authenticate() }
                 Task { @MainActor in

@@ -969,20 +969,21 @@ struct SafeToSpendView: View {
         let s = f.safeToSpend
         List {
             Section {
+                let isOver = s.isShort || s.isOverToday || s.dailyProgress >= 1.0
+                let isWarning = !isOver && s.dailyProgress >= 0.55
                 VStack(spacing: 8) {
                     Text("Safe to spend today").font(.subheadline).foregroundStyle(Theme.secondaryInk)
-                    Text(Money.format(s.daily, currency))
+                    Text(Money.format(s.remainingToday, currency))
                         .font(.system(size: 46, weight: .bold).monospacedDigit())
-                        .foregroundStyle(s.isShort ? Theme.negative : Theme.cobalt)
+                        .foregroundStyle(isOver ? Theme.negative : (isWarning ? Theme.warning : Theme.cobalt))
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
-                        .animatedNumber(s.daily)
-                    Text("\(Money.format(s.monthly, currency)) for the next \(s.daysLeft) day\(s.daysLeft == 1 ? "" : "s")")
-                        .font(.subheadline.monospacedDigit())
+                        .animatedNumber(s.remainingToday)
+                    Text("Today limit \(Money.format(s.dailyLimit, currency)) · \(Money.format(s.monthly, currency)) for \(s.daysLeft) day\(s.daysLeft == 1 ? "" : "s")")
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(Theme.secondaryInk)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
-                        .animatedNumber(s.monthly)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 12)
@@ -995,16 +996,17 @@ struct SafeToSpendView: View {
                 row("Essential spending", "Left in essential budgets", s.essentials, symbol: "cart.fill", color: Color(hex: 0x22A565), sign: -1)
                 row("Savings commitments", "Still to set aside this month", s.savings, symbol: "banknote.fill", color: Color(hex: 0x8B5CF6), sign: -1)
                 row("Loans & liabilities", "Monthly loan payments & card balances", s.liabilities, symbol: "creditcard.trianglebadge.exclamationmark", color: Theme.negative, sign: -1)
+                row("Spent today", "Deducted from today limit", s.spentToday, symbol: "flame.fill", color: Theme.warning, sign: -1)
                 LabeledContent {
-                    Text(Money.format(s.monthly, currency))
+                    Text(Money.format(s.remainingToday, currency))
                         .font(.headline.monospacedDigit())
-                        .foregroundStyle(Theme.ink)
+                        .foregroundStyle(s.isShort || s.isOverToday ? Theme.negative : Theme.ink)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                         .layoutPriority(1)
-                        .animatedNumber(s.monthly)
+                        .animatedNumber(s.remainingToday)
                 } label: {
-                    Text("Safe this month").font(.headline)
+                    Text("Safe to spend today").font(.headline)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                 }
@@ -1013,7 +1015,7 @@ struct SafeToSpendView: View {
             } footer: {
                 Text(s.isShort
                      ? "Your commitments and liabilities are higher than your spendable balance. Consider pausing a savings goal or moving money from savings."
-                     : "Divided evenly across the \(s.daysLeft) days left this month. Spend less today and tomorrow's amount grows.")
+                     : "Today limit (\(Money.format(s.dailyLimit, currency))) is divided across the \(s.daysLeft) days left this cycle and updates live as you spend today.")
             }
 
             let assets = accounts.filter { !$0.kind.isLiability && $0.includeInNetWorth }

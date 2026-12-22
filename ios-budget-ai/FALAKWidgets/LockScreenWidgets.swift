@@ -9,9 +9,15 @@ struct LockSafeGaugeWidget: Widget {
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: FALAKTimelineProvider()) { entry in
-            LockSafeGaugeWidgetView(entry: entry)
-                .containerBackground(.clear, for: .widget)
-                .widgetURL(FALAKWidgetRoute.timeMachine.url)
+            Group {
+                if entry.snapshot.isSynced {
+                    LockSafeGaugeWidgetView(entry: entry)
+                } else {
+                    Text("Open FALAK")
+                }
+            }
+            .containerBackground(.clear, for: .widget)
+            .widgetURL(FALAKWidgetRoute.timeMachine.url)
         }
         .configurationDisplayName("Safe / Day Gauge")
         .description("Daily safe spend and payday countdown on your Lock Screen.")
@@ -65,9 +71,15 @@ struct LockNextBillWidget: Widget {
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: FALAKTimelineProvider()) { entry in
-            LockNextBillWidgetView(entry: entry)
-                .containerBackground(.clear, for: .widget)
-                .widgetURL(FALAKWidgetRoute.bills.url)
+            Group {
+                if entry.snapshot.isSynced {
+                    LockNextBillWidgetView(entry: entry)
+                } else {
+                    Text("Open FALAK")
+                }
+            }
+            .containerBackground(.clear, for: .widget)
+            .widgetURL(FALAKWidgetRoute.bills.url)
         }
         .configurationDisplayName("Next Bill Due")
         .description("Shows your nearest unpaid bill or credit card payment on the Lock Screen.")
@@ -118,9 +130,15 @@ struct LockNetWorthWidget: Widget {
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: FALAKTimelineProvider()) { entry in
-            LockNetWorthWidgetView(entry: entry)
-                .containerBackground(.clear, for: .widget)
-                .widgetURL(FALAKWidgetRoute.accounts.url)
+            Group {
+                if entry.snapshot.isSynced {
+                    LockNetWorthWidgetView(entry: entry)
+                } else {
+                    Text("Open FALAK")
+                }
+            }
+            .containerBackground(.clear, for: .widget)
+            .widgetURL(FALAKWidgetRoute.accounts.url)
         }
         .configurationDisplayName("Net Worth (Lock)")
         .description("Compact Net Worth readout on your Lock Screen.")

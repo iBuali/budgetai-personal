@@ -28,12 +28,12 @@ enum WidgetSnapshotWriter {
             ? (p.projectedPoints.last?.expectedWithVariable ?? p.projectedEndBalance)
             : p.projectedEndBalance
 
-        // Downsample timeline so the widget chart renders fast and smoothly
+        // Downsample timeline so the widget chart renders fast and smoothly using real wavy Expected Balance
         let sampledPoints: [FALAKWidgetPoint] = {
             let actual = p.actualPoints
             let projected = p.projectedPoints
             let maxActual = 12
-            let maxProjected = 14
+            let maxProjected = 16
             func downsample(_ list: [ProjectionTimelinePoint], maxCount: Int) -> [ProjectionTimelinePoint] {
                 guard list.count > maxCount, maxCount > 1 else { return list }
                 let step = Double(list.count - 1) / Double(maxCount - 1)
@@ -48,7 +48,8 @@ enum WidgetSnapshotWriter {
                 idx += 1
             }
             for pt in downsample(projected, maxCount: maxProjected) {
-                out.append(FALAKWidgetPoint(id: idx, date: pt.date, balance: pt.balance, isActual: false))
+                let yVal = p.hasVariableBand ? pt.expectedWithVariable : pt.balance
+                out.append(FALAKWidgetPoint(id: idx, date: pt.date, balance: yVal, isActual: false))
                 idx += 1
             }
             return out
@@ -171,7 +172,8 @@ enum WidgetSnapshotWriter {
         let snapshot = FALAKWidgetSnapshot(
             updatedAt: now,
             currency: currency,
-            hasData: p.hasSufficientData,
+            hasData: p.hasSufficientData && p.historyDaysCount >= 90,
+            isSynced: true,
             safeToSpendPerDay: safe.daily,
             spentToday: safe.spentToday,
             dailyLimit: safe.dailyLimit,

@@ -17,17 +17,18 @@ struct FALAKTimelineProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (FALAKWidgetEntry) -> Void) {
-        let snap = context.isPreview ? .placeholder : (FALAKWidgetSnapshot.load() ?? .placeholder)
+        let snap = context.isPreview ? .placeholder : (FALAKWidgetSnapshot.load() ?? .empty)
         let testAmount = FALAKWidgetGroup.defaults.double(forKey: FALAKWidgetGroup.buyNowTestAmountKey)
         completion(FALAKWidgetEntry(date: Date(), snapshot: snap, buyNowTestAmount: testAmount))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<FALAKWidgetEntry>) -> Void) {
         let now = Date()
-        let snap = FALAKWidgetSnapshot.load() ?? .placeholder
+        // Never show fake placeholder data on a real Home Screen / Lock Screen widget.
+        let snap = FALAKWidgetSnapshot.load() ?? .empty
         let testAmount = FALAKWidgetGroup.defaults.double(forKey: FALAKWidgetGroup.buyNowTestAmountKey)
         let entry = FALAKWidgetEntry(date: now, snapshot: snap, buyNowTestAmount: testAmount)
-        let nextUpdate = Calendar.current.date(byAdding: .minute, value: 30, to: now) ?? now.addingTimeInterval(1800)
+        let nextUpdate = Calendar.current.date(byAdding: .minute, value: 15, to: now) ?? now.addingTimeInterval(900)
         completion(Timeline(entries: [entry], policy: .after(nextUpdate)))
     }
 }
@@ -180,4 +181,30 @@ func dueLabel(for date: Date) -> String {
     if days == 0 { return "Today" }
     if days == 1 { return "Tomorrow" }
     return "In \(days)d"
+}
+
+struct WidgetSyncEmptyView: View {
+    let title: String
+    let symbol: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            WidgetHeaderRow(title: title, symbol: symbol, tint: WTheme.cobalt)
+            Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(WTheme.cobalt)
+                Text("Open FALAK to sync")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+            }
+            Text("Enable App Group in signer to share live data.")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+    }
 }

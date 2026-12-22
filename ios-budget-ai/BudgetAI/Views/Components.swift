@@ -304,11 +304,13 @@ struct RingView: View {
 
 /// Interactive Apple Fitness-style daily spending ring using FALAK's colors.
 /// Shifts from FALAK cobalt -> partially red as the ring approaches full -> full red once closed/exceeded.
+/// Includes a smooth sweep animation and a subtle ambient breathing glow around the active arc.
 struct DailySpendRingView: View {
     let progress: Double
     let isShort: Bool
     var lineWidth: CGFloat = 12
     @State private var animatedProgress: Double = 0
+    @State private var glowPulse: Bool = false
 
     private var ringColor: Color {
         if isShort || progress >= 1.0 { return Theme.negative }
@@ -329,17 +331,23 @@ struct DailySpendRingView: View {
             )
         }
         if progress >= 0.55 {
-            // Partially red near the leading edge as the ring begins to close
-            return AngularGradient(
-                gradient: Gradient(stops: [
-                    .init(color: Theme.cobalt, location: 0.0),
-                    .init(color: Color(hex: 0x7C5CFF), location: max(0.08, progress * 0.45)),
-                    .init(color: Theme.warning, location: max(0.20, progress * 0.74)),
-                    .init(color: Theme.negative, location: min(1.0, progress)),
-                    .init(color: Theme.negative, location: 1.0)
-                ]),
-                center: .center
-            )
+            // Smooth transition from FALAK cobalt through amber into red near the leading edge.
+            // Keep location 1.0 cobalt when progress < 0.96 so the rounded 12 o'clock start cap never bleeds red.
+            let redEnd = min(0.95, progress)
+            var stops: [Gradient.Stop] = [
+                .init(color: Theme.cobalt, location: 0.0),
+                .init(color: Color(hex: 0x7C5CFF), location: max(0.08, progress * 0.42)),
+                .init(color: Theme.warning, location: max(0.22, progress * 0.72)),
+                .init(color: Theme.negative, location: redEnd)
+            ]
+            if progress < 0.96 {
+                stops.append(.init(color: Theme.negative, location: min(0.965, progress + 0.01)))
+                stops.append(.init(color: Theme.cobalt, location: 0.985))
+                stops.append(.init(color: Theme.cobalt, location: 1.0))
+            } else {
+                stops.append(.init(color: Theme.negative, location: 1.0))
+            }
+            return AngularGradient(gradient: Gradient(stops: stops), center: .center)
         }
         return AngularGradient(
             gradient: Gradient(stops: [
@@ -360,48 +368,57 @@ struct DailySpendRingView: View {
     var body: some View {
         let target = min(max(progress, 0), 1)
         let shown = min(max(animatedProgress, 0), 1)
-        GeometryReader { geo in
-            let size = min(geo.size.width, geo.size.height)
-            let radius = (size - lineWidth) / 2
-            let angle = (shown * 360.0 - 90.0) * .pi / 180.0
-            let tipX = geo.size.width / 2 + cos(angle) * radius
-            let tipY = geo.size.height / 2 + sin(angle) * radius
-            let tipColor: Color = (isShort || target >= 1.0 || target >= 0.55)
-                ? (target >= 0.55 || isShort ? Theme.negative : ringColor)
-                : Color(hex: 0x7C5CFF)
 
-            ZStack {
+        ZStack {
+            // Subtle ambient breathing glow behind the active arc
+            if shown > 0.01 {
                 Circle()
-                    .stroke(trackColor, lineWidth: lineWidth)
+                    .trim(from: 0, to: shown)
+                    .stroke(
+                        ringGradient,
+                        style: StrokeStyle(lineWidth: lineWidth + (glowPulse ? 5 : 2), lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+                    .blur(radius: glowPulse ? 8 : 5)
+                    .opacity(glowPulse ? (target >= 0.85 || isShort ? 0.50 : 0.34) : 0.16)
+            }
 
-                if shown > 0.004 {
-                    Circle()
-                        .trim(from: 0, to: shown)
-                        .stroke(
-                            ringGradient,
-                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(-90))
-                        .shadow(color: ringColor.opacity(0.28), radius: 5, y: 1)
+            // Track ring
+            Circle()
+                .stroke(trackColor, lineWidth: lineWidth)
 
-                    // Apple Fitness-style overlapping glowing cap dot at the tip
-                    if shown > 0.03 {
-                        Circle()
-                            .fill(tipColor)
-                            .frame(width: lineWidth, height: lineWidth)
-                            .shadow(color: Color.black.opacity(shown >= 0.92 ? 0.30 : 0.14), radius: shown >= 0.92 ? 4 : 2)
-                            .position(x: tipX, y: tipY)
-                    }
-                }
+            // Main crisp rounded arc (no detached overlapping dot at the tip)
+            if shown > 0.004 {
+                Circle()
+                    .trim(from: 0, to: shown)
+                    .stroke(
+                        ringGradient,
+                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+                    .shadow(color: ringColor.opacity(0.28), radius: 4, y: 1)
+
+                // Soft subtle highlight sheen sweeping along the ring edge
+                Circle()
+                    .trim(from: max(0, shown - 0.12), to: shown)
+                    .stroke(
+                        Color.white.opacity(glowPulse ? 0.30 : 0.08),
+                        style: StrokeStyle(lineWidth: max(2, lineWidth * 0.28), lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
             }
         }
+        .scaleEffect(glowPulse && (isShort || target >= 0.99) ? 1.02 : 1.0)
         .onAppear {
-            withAnimation(.spring(response: 0.72, dampingFraction: 0.80)) {
+            withAnimation(.spring(response: 0.78, dampingFraction: 0.78)) {
                 animatedProgress = target
+            }
+            withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
+                glowPulse = true
             }
         }
         .onChange(of: target) { _, newVal in
-            withAnimation(.spring(response: 0.58, dampingFraction: 0.78)) {
+            withAnimation(.spring(response: 0.60, dampingFraction: 0.76)) {
                 animatedProgress = newVal
             }
         }

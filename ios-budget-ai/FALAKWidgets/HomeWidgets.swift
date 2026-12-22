@@ -45,16 +45,22 @@ private struct WidgetDailySpendRing: View {
             )
         }
         if progress >= 0.55 {
-            return AngularGradient(
-                gradient: Gradient(stops: [
-                    .init(color: WTheme.cobalt, location: 0.0),
-                    .init(color: Color(red: 0.49, green: 0.36, blue: 1.0), location: max(0.08, progress * 0.45)),
-                    .init(color: WTheme.warning, location: max(0.20, progress * 0.74)),
-                    .init(color: WTheme.negative, location: min(1.0, progress)),
-                    .init(color: WTheme.negative, location: 1.0)
-                ]),
-                center: .center
-            )
+            // Keep location 1.0 cobalt when progress < 0.96 so the rounded 12 o'clock start cap never bleeds red.
+            let redEnd = min(0.95, progress)
+            var stops: [Gradient.Stop] = [
+                .init(color: WTheme.cobalt, location: 0.0),
+                .init(color: Color(red: 0.49, green: 0.36, blue: 1.0), location: max(0.08, progress * 0.42)),
+                .init(color: WTheme.warning, location: max(0.22, progress * 0.72)),
+                .init(color: WTheme.negative, location: redEnd)
+            ]
+            if progress < 0.96 {
+                stops.append(.init(color: WTheme.negative, location: min(0.965, progress + 0.01)))
+                stops.append(.init(color: WTheme.cobalt, location: 0.985))
+                stops.append(.init(color: WTheme.cobalt, location: 1.0))
+            } else {
+                stops.append(.init(color: WTheme.negative, location: 1.0))
+            }
+            return AngularGradient(gradient: Gradient(stops: stops), center: .center)
         }
         return AngularGradient(
             gradient: Gradient(stops: [
@@ -71,28 +77,13 @@ private struct WidgetDailySpendRing: View {
         let track: Color = (isOver || progress >= 1.0)
             ? WTheme.negative.opacity(0.18)
             : (progress >= 0.55 ? WTheme.warning.opacity(0.16) : WTheme.cobalt.opacity(0.18))
-        GeometryReader { geo in
-            let size = min(geo.size.width, geo.size.height)
-            let radius = (size - lineWidth) / 2
-            let angle = (clamped * 360.0 - 90.0) * .pi / 180.0
-            let tipX = geo.size.width / 2 + cos(angle) * radius
-            let tipY = geo.size.height / 2 + sin(angle) * radius
-            let tipColor: Color = (isOver || progress >= 0.55) ? WTheme.negative : Color(red: 0.49, green: 0.36, blue: 1.0)
-
-            ZStack {
-                Circle().stroke(track, lineWidth: lineWidth)
-                if clamped > 0.004 {
-                    Circle()
-                        .trim(from: 0, to: clamped)
-                        .stroke(ringGradient, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                    if clamped > 0.03 {
-                        Circle()
-                            .fill(tipColor)
-                            .frame(width: lineWidth, height: lineWidth)
-                            .position(x: tipX, y: tipY)
-                    }
-                }
+        ZStack {
+            Circle().stroke(track, lineWidth: lineWidth)
+            if clamped > 0.004 {
+                Circle()
+                    .trim(from: 0, to: clamped)
+                    .stroke(ringGradient, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
             }
         }
     }
@@ -104,123 +95,173 @@ private struct SafeToSpendWidgetView: View {
 
     var body: some View {
         let s = entry.snapshot
+        if !s.isSynced {
+            WidgetSyncEmptyView(title: "Safe to spend", symbol: "clock.arrow.2.circlepath")
+        } else {
         let progress = s.dailyProgress
         let isOver = s.remainingToday < -0.0005 || progress >= 1.0
         let isWarning = !isOver && progress >= 0.55
         let tint: Color = isOver ? WTheme.negative : (isWarning ? WTheme.warning : WTheme.cobalt)
-        let statusTitle = isOver ? "Limit hit" : (isWarning ? "Close" : "On track")
-        let days = s.safeDaysLeft > 0 ? s.safeDaysLeft : s.daysUntilPayday
-        let totalLeft = s.safeMonthlyTotal > 0 ? s.safeMonthlyTotal : s.startingBalance
-        let spentCompact: String = {
+        let spentDecimals = s.spentToday >= 1000 ? 0 : (s.spentToday >= 100 ? 1 : FALAKWidgetFormat.digits(for: s.currency))
+        let spentFormatted: String = {
             let f = NumberFormatter()
             f.numberStyle = .decimal
-            let d = s.spentToday >= 100 ? 0 : (s.spentToday >= 10 ? 1 : 2)
-            f.minimumFractionDigits = d
-            f.maximumFractionDigits = d
-            return f.string(from: NSNumber(value: abs(s.spentToday))) ?? String(format: "%.\(d)f", abs(s.spentToday))
+            f.minimumFractionDigits = spentDecimals
+            f.maximumFractionDigits = spentDecimals
+            return f.string(from: NSNumber(value: abs(s.spentToday))) ?? String(format: "%.\(spentDecimals)f", abs(s.spentToday))
         }()
 
         if family == .systemSmall {
             VStack(spacing: 5) {
-                WidgetHeaderRow(title: "Safe Today", symbol: "flame.fill", tint: tint, trailing: "\(days)d")
+                WidgetHeaderRow(title: "Safe Today", symbol: "clock.arrow.2.circlepath", tint: tint)
                 ZStack {
-                    WidgetDailySpendRing(progress: progress, isOver: isOver, lineWidth: 8)
+                    WidgetDailySpendRing(progress: progress, isOver: isOver, lineWidth: 8.5)
                     VStack(spacing: 0) {
                         Text(isOver ? "OVER" : "SPENT")
                             .font(.system(size: 7, weight: .bold))
                             .foregroundStyle(isOver ? WTheme.negative : .secondary)
-                        Text(spentCompact)
+                        Text(spentFormatted)
                             .font(.system(size: 13, weight: .bold).monospacedDigit())
                             .foregroundStyle(isOver ? WTheme.negative : .primary)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.6)
+                            .minimumScaleFactor(0.55)
+                        Text(FALAKWidgetFormat.symbol(for: s.currency))
+                            .font(.system(size: 6.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 10)
                 }
-                .frame(width: 72, height: 72)
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text(FALAKWidgetFormat.compact(s.remainingToday, s.currency))
-                        .font(.system(size: 12, weight: .bold).monospacedDigit())
-                        .foregroundStyle(tint)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.65)
-                    Text("left")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
-                }
-                Text("Total \(FALAKWidgetFormat.compact(totalLeft, s.currency))")
-                    .font(.system(size: 9, weight: .medium).monospacedDigit())
+                .frame(width: 74, height: 74)
+                Text(FALAKWidgetFormat.money(s.remainingToday, s.currency, decimals: FALAKWidgetFormat.digits(for: s.currency)))
+                    .font(.system(size: 14, weight: .bold).monospacedDigit())
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.65)
+                Text("Today limit \(FALAKWidgetFormat.compact(s.dailyLimit, s.currency))")
+                    .font(.system(size: 8.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
         } else {
-            HStack(spacing: 12) {
+            let chartVals = s.projectionPoints.map(\.balance)
+            let cMin = chartVals.min() ?? 0
+            let cMax = chartVals.max() ?? 100
+            let cSpan = max(10.0, cMax - cMin)
+            let yLo = cMin - cSpan * 0.14
+            let yHi = cMax + cSpan * 0.16
+
+            HStack(spacing: 14) {
                 ZStack {
                     WidgetDailySpendRing(progress: progress, isOver: isOver, lineWidth: 10)
                     VStack(spacing: 1) {
                         Text(isOver ? "OVER" : "SPENT")
                             .font(.system(size: 7.5, weight: .bold))
+                            .tracking(0.6)
                             .foregroundStyle(isOver ? WTheme.negative : .secondary)
-                        Text(spentCompact)
+                        Text(spentFormatted)
                             .font(.system(size: 15, weight: .bold).monospacedDigit())
                             .foregroundStyle(isOver ? WTheme.negative : .primary)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.55)
+                            .minimumScaleFactor(0.5)
                         Text(FALAKWidgetFormat.symbol(for: s.currency))
                             .font(.system(size: 7.5, weight: .semibold))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 12)
                 }
-                .frame(width: 86, height: 86)
+                .frame(width: 88, height: 88)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 5) {
-                        Text("Safe today")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 2)
-                        WidgetStatusPill(text: statusTitle, color: tint)
-                    }
+                    Text("Safe to spend today")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     Text(FALAKWidgetFormat.money(s.remainingToday, s.currency))
-                        .font(.system(size: 20, weight: .bold).monospacedDigit())
+                        .font(.system(size: 22, weight: .bold).monospacedDigit())
                         .foregroundStyle(tint)
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
-                    Text("\(FALAKWidgetFormat.compact(totalLeft, s.currency)) total · \(days)d left")
-                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.primary)
+                    Text("Today limit \(FALAKWidgetFormat.money(s.dailyLimit, s.currency))")
+                        .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    if !s.projectionPoints.isEmpty {
+
+                    if s.hasData && s.projectionPoints.count >= 2 {
+                        let actualPts = s.projectionPoints.filter(\.isActual)
+                        let projPts = s.projectionPoints.filter { !$0.isActual }
+                        let lineTint = WTheme.statusColor(s.cycleStatus)
                         Chart {
-                            ForEach(s.projectionPoints.filter(\.isActual)) { pt in
+                            ForEach(actualPts) { pt in
+                                AreaMark(
+                                    x: .value("Date", pt.date),
+                                    yStart: .value("Floor", yLo),
+                                    yEnd: .value("Balance", pt.balance),
+                                    series: .value("A", "ActualArea")
+                                )
+                                .foregroundStyle(
+                                    LinearGradient(
+                                        colors: [Color.primary.opacity(0.14), Color.primary.opacity(0.01)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .interpolationMethod(.monotone)
+
                                 LineMark(
                                     x: .value("Date", pt.date),
                                     y: .value("Balance", pt.balance),
                                     series: .value("S", "Actual")
                                 )
-                                .foregroundStyle(.primary.opacity(0.65))
-                                .lineStyle(StrokeStyle(lineWidth: 1.5))
+                                .foregroundStyle(Color.primary.opacity(0.82))
+                                .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round))
                                 .interpolationMethod(.monotone)
                             }
-                            ForEach(s.projectionPoints.filter { !$0.isActual }) { pt in
+                            ForEach(projPts) { pt in
+                                AreaMark(
+                                    x: .value("Date", pt.date),
+                                    yStart: .value("Floor", yLo),
+                                    yEnd: .value("Balance", pt.balance),
+                                    series: .value("A", "ExpArea")
+                                )
+                                .foregroundStyle(
+                                    LinearGradient(
+                                        colors: [lineTint.opacity(0.24), lineTint.opacity(0.01)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .interpolationMethod(.monotone)
+
                                 LineMark(
                                     x: .value("Date", pt.date),
                                     y: .value("Balance", pt.balance),
-                                    series: .value("S", "Committed")
+                                    series: .value("S", "Expected")
                                 )
-                                .foregroundStyle(tint)
-                                .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [3, 2]))
+                                .foregroundStyle(lineTint)
+                                .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, dash: [3, 2.5]))
                                 .interpolationMethod(.monotone)
                             }
+                            if let lastPt = projPts.last {
+                                PointMark(x: .value("Date", lastPt.date), y: .value("Balance", lastPt.balance))
+                                    .symbolSize(28)
+                                    .foregroundStyle(lineTint)
+                            }
                         }
+                        .chartYScale(domain: yLo...yHi)
                         .chartXAxis(.hidden)
                         .chartYAxis(.hidden)
-                        .frame(height: 24)
+                        .frame(height: 36)
+                        .padding(.top, 2)
+                    } else {
+                        Text("Forecast needs 90 days of history")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 4)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+        }
         }
     }
 }
@@ -232,9 +273,15 @@ struct NetWorthWidget: Widget {
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: FALAKTimelineProvider()) { entry in
-            NetWorthWidgetView(entry: entry)
-                .falakWidgetBackground()
-                .widgetURL(FALAKWidgetRoute.accounts.url)
+            Group {
+                if entry.snapshot.isSynced {
+                    NetWorthWidgetView(entry: entry)
+                } else {
+                    WidgetSyncEmptyView(title: "Net Worth", symbol: "chart.line.uptrend.xyaxis")
+                }
+            }
+            .falakWidgetBackground()
+            .widgetURL(FALAKWidgetRoute.accounts.url)
         }
         .configurationDisplayName("Net Worth")
         .description("Total Net Worth with assets, liabilities, and top account balances.")
@@ -334,9 +381,15 @@ struct UpcomingBillsWidget: Widget {
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: FALAKTimelineProvider()) { entry in
-            UpcomingBillsWidgetView(entry: entry)
-                .falakWidgetBackground()
-                .widgetURL(FALAKWidgetRoute.bills.url)
+            Group {
+                if entry.snapshot.isSynced {
+                    UpcomingBillsWidgetView(entry: entry)
+                } else {
+                    WidgetSyncEmptyView(title: "Upcoming Bills", symbol: "calendar.badge.clock")
+                }
+            }
+            .falakWidgetBackground()
+            .widgetURL(FALAKWidgetRoute.bills.url)
         }
         .configurationDisplayName("Upcoming Bills")
         .description("Next unpaid bills and credit card due dates with countdowns.")
@@ -405,9 +458,15 @@ struct BudgetsWidget: Widget {
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: FALAKTimelineProvider()) { entry in
-            BudgetsWidgetView(entry: entry)
-                .falakWidgetBackground()
-                .widgetURL(FALAKWidgetRoute.budgets.url)
+            Group {
+                if entry.snapshot.isSynced {
+                    BudgetsWidgetView(entry: entry)
+                } else {
+                    WidgetSyncEmptyView(title: "Budgets", symbol: "chart.bar.fill")
+                }
+            }
+            .falakWidgetBackground()
+            .widgetURL(FALAKWidgetRoute.budgets.url)
         }
         .configurationDisplayName("Budget Progress")
         .description("Monthly budget status ring and top category progress bars.")
@@ -517,9 +576,15 @@ struct BuyNowWidget: Widget {
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: FALAKTimelineProvider()) { entry in
-            BuyNowWidgetView(entry: entry)
-                .falakWidgetBackground()
-                .widgetURL(FALAKWidgetRoute.timeMachine.url)
+            Group {
+                if entry.snapshot.isSynced {
+                    BuyNowWidgetView(entry: entry)
+                } else {
+                    WidgetSyncEmptyView(title: "Buy Now?", symbol: "cart.badge.questionmark")
+                }
+            }
+            .falakWidgetBackground()
+            .widgetURL(FALAKWidgetRoute.timeMachine.url)
         }
         .configurationDisplayName("Buy Now? Quick Check")
         .description("Interactive calculator to test a purchase against your cycle forecast.")
@@ -641,9 +706,15 @@ struct WishlistWidget: Widget {
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: FALAKTimelineProvider()) { entry in
-            WishlistWidgetView(entry: entry)
-                .falakWidgetBackground()
-                .widgetURL(FALAKWidgetRoute.wishlist.url)
+            Group {
+                if entry.snapshot.isSynced {
+                    WishlistWidgetView(entry: entry)
+                } else {
+                    WidgetSyncEmptyView(title: "Wishlist", symbol: "heart.text.square.fill")
+                }
+            }
+            .falakWidgetBackground()
+            .widgetURL(FALAKWidgetRoute.wishlist.url)
         }
         .configurationDisplayName("Wishlist Watch")
         .description("Top priority wishlist item with live price drop and Buy Now? verdict.")
@@ -707,9 +778,15 @@ struct AlertsWidget: Widget {
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: FALAKTimelineProvider()) { entry in
-            AlertsWidgetView(entry: entry)
-                .falakWidgetBackground()
-                .widgetURL(FALAKWidgetRoute.alerts.url)
+            Group {
+                if entry.snapshot.isSynced {
+                    AlertsWidgetView(entry: entry)
+                } else {
+                    WidgetSyncEmptyView(title: "Alerts", symbol: "bell.badge.fill")
+                }
+            }
+            .falakWidgetBackground()
+            .widgetURL(FALAKWidgetRoute.alerts.url)
         }
         .configurationDisplayName("Insights & Alerts")
         .description("Unread alert count and top urgent financial risk or reminder.")

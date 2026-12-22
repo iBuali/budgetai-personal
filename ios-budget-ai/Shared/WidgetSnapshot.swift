@@ -5,10 +5,17 @@ import Foundation
 public enum FALAKWidgetGroup {
     public static let suiteName = "group.com.personal.budgetai.h6klv4u0xbpkhe31v9hk0"
     public static let snapshotKey = "falak.widget.snapshot.v1"
+    public static let snapshotFileName = "falak_widget_snapshot_v1.json"
     public static let buyNowTestAmountKey = "falak.widget.buyNowTestAmount.v1"
 
     public static var defaults: UserDefaults {
         UserDefaults(suiteName: suiteName) ?? .standard
+    }
+
+    public static var sharedFileURL: URL? {
+        FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: suiteName)?
+            .appendingPathComponent(snapshotFileName)
     }
 }
 
@@ -147,6 +154,7 @@ public struct FALAKWidgetSnapshot: Codable, Hashable, Sendable {
     public var updatedAt: Date
     public var currency: String
     public var hasData: Bool
+    public var isSynced: Bool = true
 
     // Payday & Safe to Spend
     public var safeToSpendPerDay: Double
@@ -192,6 +200,7 @@ public struct FALAKWidgetSnapshot: Codable, Hashable, Sendable {
         updatedAt: Date,
         currency: String,
         hasData: Bool,
+        isSynced: Bool = true,
         safeToSpendPerDay: Double,
         spentToday: Double = 0,
         dailyLimit: Double = 0,
@@ -224,6 +233,7 @@ public struct FALAKWidgetSnapshot: Codable, Hashable, Sendable {
         self.updatedAt = updatedAt
         self.currency = currency
         self.hasData = hasData
+        self.isSynced = isSynced
         self.safeToSpendPerDay = safeToSpendPerDay
         self.spentToday = spentToday
         self.dailyLimit = dailyLimit
@@ -255,6 +265,12 @@ public struct FALAKWidgetSnapshot: Codable, Hashable, Sendable {
     }
 
     public static func load() -> FALAKWidgetSnapshot? {
+        // Prefer the shared App Group container file (more reliable than CFPreferences cache across processes).
+        if let url = FALAKWidgetGroup.sharedFileURL,
+           let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(FALAKWidgetSnapshot.self, from: data) {
+            return decoded
+        }
         guard let data = FALAKWidgetGroup.defaults.data(forKey: FALAKWidgetGroup.snapshotKey) else {
             return nil
         }
@@ -264,6 +280,49 @@ public struct FALAKWidgetSnapshot: Codable, Hashable, Sendable {
     public func save() {
         guard let data = try? JSONEncoder().encode(self) else { return }
         FALAKWidgetGroup.defaults.set(data, forKey: FALAKWidgetGroup.snapshotKey)
+        FALAKWidgetGroup.defaults.synchronize()
+        if let url = FALAKWidgetGroup.sharedFileURL {
+            try? data.write(to: url, options: [.atomic])
+        }
+    }
+
+    /// Empty truthful snapshot shown on real Home/Lock Screen widgets before the app writes real data.
+    public static var empty: FALAKWidgetSnapshot {
+        let now = Date()
+        return FALAKWidgetSnapshot(
+            updatedAt: now,
+            currency: "BHD",
+            hasData: false,
+            isSynced: false,
+            safeToSpendPerDay: 0,
+            spentToday: 0,
+            dailyLimit: 0,
+            remainingToday: 0,
+            safeMonthlyTotal: 0,
+            safeDaysLeft: 0,
+            startingBalance: 0,
+            projectedEndBalance: 0,
+            expectedEndBalance: 0,
+            lowestBalance: 0,
+            bandLowEndBalance: 0,
+            bandHighEndBalance: 0,
+            hasVariableBand: false,
+            daysUntilPayday: 0,
+            horizonEnd: now,
+            cycleStatus: .safe,
+            cycleStatusTitle: "Sync",
+            projectionPoints: [],
+            netWorth: 0,
+            totalAssets: 0,
+            totalLiabilities: 0,
+            topAccounts: [],
+            upcomingBills: [],
+            totalBudgetSpent: 0,
+            totalBudgetLimit: 0,
+            topBudgets: [],
+            topWishlistItem: nil,
+            alertSummary: FALAKWidgetAlertSummary(unreadCount: 0, totalCount: 0, topTitle: nil, topMessage: nil, topStatus: .safe)
+        )
     }
 
     public var dailyProgress: Double {

@@ -276,6 +276,115 @@ enum InsightsAIService {
         )
     }
 
+    // MARK: - Weekly Cached AI Seasonal Occasions Prediction (non-blocking, silent fallback)
+
+    private struct CachedAISeasonalEvent: Codable {
+        let id: String
+        let title: String
+        let dateISO: String
+        let note: String
+    }
+
+    private struct CachedAISeasonalPayload: Codable {
+        let fetchedAt: Date
+        let events: [CachedAISeasonalEvent]
+    }
+
+    private static let seasonalCacheKey = "falak.ai.seasonalPredictions.v1"
+    private static let seasonalRefreshInterval: TimeInterval = 7 * 86_400
+
+    static func cachedWeeklySeasonalPredictions(now: Date = .now) -> [FinancialProjectionEvent] {
+        guard let data = UserDefaults.standard.data(forKey: seasonalCacheKey),
+              let payload = try? JSONDecoder().decode(CachedAISeasonalPayload.self, from: data) else {
+            return []
+        }
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd"
+        return payload.events.compactMap { item in
+            guard let date = fmt.date(from: item.dateISO) else { return nil }
+            return FinancialProjectionEvent(
+                id: item.id,
+                title: item.title,
+                date: date,
+                amount: 0,
+                signedImpact: 0,
+                kind: .seasonalEid,
+                accountOrCategory: "Seasonal Planning",
+                explanation: item.note,
+                isConfirmed: false
+            )
+        }
+    }
+
+    static func fetchWeeklySeasonalPredictionsIfDue(now: Date = .now) async -> [FinancialProjectionEvent] {
+        if let data = UserDefaults.standard.data(forKey: seasonalCacheKey),
+           let payload = try? JSONDecoder().decode(CachedAISeasonalPayload.self, from: data),
+           now.timeIntervalSince(payload.fetchedAt) < seasonalRefreshInterval {
+            return cachedWeeklySeasonalPredictions(now: now)
+        }
+        guard GeminiAccount.isConfigured, let client = try? GeminiAccount.client() else {
+            return cachedWeeklySeasonalPredictions(now: now)
+        }
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd"
+        let startStr = fmt.string(from: now)
+        let end = Calendar.current.date(byAdding: .day, value: 45, to: now) ?? now.addingTimeInterval(45 * 86_400)
+        let endStr = fmt.string(from: end)
+
+        let schema: [String: Any] = [
+            "type": "OBJECT",
+            "properties": [
+                "events": [
+                    "type": "ARRAY",
+                    "items": [
+                        "type": "OBJECT",
+                        "properties": [
+                            "title": ["type": "STRING"],
+                            "date": ["type": "STRING"],
+                            "note": ["type": "STRING"]
+                        ],
+                        "required": ["title", "date", "note"]
+                    ]
+                ]
+            ],
+            "required": ["events"]
+        ]
+        let system = """
+        You list real upcoming public, cultural, religious, or family spending occasions in Bahrain / GCC between two dates.
+        Only return genuine notable occasions (max 4). Use YYYY-MM-DD dates strictly within range. Keep notes short (1 sentence).
+        """
+        let prompt = "List notable spending occasions or holidays in Bahrain/GCC from \(startStr) to \(endStr)."
+
+        guard let reply = try? await client.generate(system: system, turns: [GeminiTurn(isUser: true, text: prompt)], schema: schema, temperature: 0.2),
+              let obj = try? GeminiClient.decodeObject(reply),
+              let rawEvents = obj["events"] as? [[String: Any]] else {
+            return cachedWeeklySeasonalPredictions(now: now)
+        }
+
+        let cachedItems: [CachedAISeasonalEvent] = rawEvents.prefix(4).compactMap { dict in
+            guard let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let dateISO = (dict["date"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let note = (dict["note"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty,
+                  let parsed = fmt.date(from: dateISO),
+                  parsed >= Calendar.current.startOfDay(for: now),
+                  parsed <= end else {
+                return nil
+            }
+            let slug = title.lowercased().replacingOccurrences(of: " ", with: "-")
+            return CachedAISeasonalEvent(id: "ai-seasonal-\(slug)-\(dateISO)", title: title, dateISO: dateISO, note: note)
+        }
+
+        if let encoded = try? JSONEncoder().encode(CachedAISeasonalPayload(fetchedAt: now, events: cachedItems)) {
+            UserDefaults.standard.set(encoded, forKey: seasonalCacheKey)
+        }
+        return cachedWeeklySeasonalPredictions(now: now)
+    }
+
     // MARK: - Grounded AI Recommendations for Simulations & Wishlist
 
     static func generateBuyNowRecommendation(simulation: BuyNowSimulationResult, currency: String) async -> String? {
