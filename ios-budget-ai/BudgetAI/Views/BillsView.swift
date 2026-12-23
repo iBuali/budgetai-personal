@@ -263,6 +263,7 @@ struct BillEditor: View {
             context.insert(b)
             return b
         }()
+        let dateChanged = bill != nil && !Calendar.current.isDate(due, inSameDayAs: target.nextDueDate)
         target.name = name.trimmingCharacters(in: .whitespaces)
         target.providerName = providerName.trimmingCharacters(in: .whitespacesAndNewlines)
         target.keywordsRaw = keywordsText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -272,6 +273,15 @@ struct BillEditor: View {
         target.frequency = frequency
         target.isSubscription = isSubscription
         target.remindersOn = reminders
+        // If user manually moved a paid bill's due date back inside the current cycle, reopen it as unpaid.
+        let currentCycle = Cycle.interval(containing: .now)
+        if dateChanged && due < currentCycle.end && target.lastPaidAt != nil {
+            target.previousDueDate = nil
+            target.lastPaidAt = nil
+            target.lastPaidMethodRaw = nil
+            target.lastPaidAmount = nil
+            target.lastPaidTxID = nil
+        }
 
         // Sync category to any transaction linked to this bill
         let targetID = target.id

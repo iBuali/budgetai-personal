@@ -164,7 +164,8 @@ struct HomeView: View {
     @State private var showCustomizeItems = false
     @State private var billToPay: Bill?
     @State private var showStatementImport = false
-    @State private var topNewAlert: FinancialAlert? = nil
+    @State private var unreadAlerts: [FinancialAlert] = []
+    private var topNewAlert: FinancialAlert? { unreadAlerts.first }
 
     private let alertStateStore = FinancialAlertStateStore.shared
     private let wishlistStore = WishlistStore.shared
@@ -502,61 +503,96 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, 4)
 
-                NavigationLink(value: HomeRoute.alerts) {
-                    homeInsightAlertCard(alert)
-                }
-                .buttonStyle(PressableStyle())
+                homeInsightAlertCard(alert)
+                    .id(alert.id)
+                    .transition(
+                        .asymmetric(
+                            insertion: .opacity
+                                .combined(with: .move(edge: .trailing))
+                                .combined(with: .scale(scale: 0.96)),
+                            removal: .opacity
+                                .combined(with: .move(edge: .leading))
+                                .combined(with: .scale(scale: 0.94))
+                        )
+                    )
             }
+            .animation(.spring(response: 0.42, dampingFraction: 0.82), value: alert.id)
+            .sensoryFeedback(.success, trigger: alertStateStore.readIDs.count)
+            .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
         }
     }
 
     private func homeInsightAlertCard(_ alert: FinancialAlert) -> some View {
         let tint = homeAlertTint(alert.priority)
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
-                IconBadge(symbol: alert.category.symbol, color: tint, size: 38)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(tint)
-                            .frame(width: 7, height: 7)
-                        Text(alert.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.ink)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                        Text(alert.priority.rawValue)
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(tint.opacity(0.14), in: Capsule())
-                            .foregroundStyle(tint)
+            NavigationLink(value: HomeRoute.alerts) {
+                HStack(alignment: .top, spacing: 12) {
+                    IconBadge(symbol: alert.category.symbol, color: tint, size: 38)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(tint)
+                                .frame(width: 7, height: 7)
+                            Text(alert.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                            Text(alert.priority.rawValue)
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(tint.opacity(0.14), in: Capsule())
+                                .foregroundStyle(tint)
+                        }
+                        Text(alert.explanation)
+                            .font(.caption)
+                            .foregroundStyle(Theme.secondaryInk)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(alert.explanation)
-                        .font(.caption)
-                        .foregroundStyle(Theme.secondaryInk)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 2)
                 }
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .padding(.top, 2)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            if alert.amount != nil || !alert.timeframe.isEmpty {
-                HStack(spacing: 8) {
-                    if let amt = alert.amount {
-                        Text(Money.format(amt, currency))
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(Theme.ink)
-                    }
-                    Text("• \(alert.timeframe)")
+            HStack(spacing: 8) {
+                if let amt = alert.amount {
+                    Text(Money.format(amt, currency))
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Theme.ink)
+                }
+                if !alert.timeframe.isEmpty {
+                    Text(alert.amount != nil ? "• \(alert.timeframe)" : alert.timeframe)
                         .font(.caption2)
                         .foregroundStyle(Theme.secondaryInk)
-                    Spacer()
+                        .lineLimit(1)
                 }
+                Spacer(minLength: 8)
+                Button {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+                        alertStateStore.markRead(alert)
+                        unreadAlerts.removeAll { $0.id == alert.id }
+                    }
+                    appState.refreshAlerts(context: context)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .font(.caption2.weight(.bold))
+                        Text("Mark as read")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(Theme.cobalt)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Theme.cobalt.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(PressableStyle())
             }
         }
         .card(padding: 14)
@@ -586,7 +622,8 @@ struct HomeView: View {
             finance: scopedFinance,
             period: .oneMonth,
             currency: currency,
-            visaTransactions: visaTxs
+            visaTransactions: visaTxs,
+            allRegisteredBills: bills
         )
         let generated = FinancialAlertsEngine.generate(
             finance: fullFinance,
@@ -595,7 +632,10 @@ struct HomeView: View {
             priceDropEvents: wishlistStore.priceDropEvents,
             currency: currency
         )
-        topNewAlert = generated.first { !alertStateStore.isDismissed($0.id) && !alertStateStore.isRead($0.id) }
+        let filtered = generated.filter { !alertStateStore.isDismissed($0.id) && !alertStateStore.isRead($0.id) }
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+            unreadAlerts = filtered
+        }
     }
 
     private func handleHomeAlertAction(_ action: FinancialAlertAction) {

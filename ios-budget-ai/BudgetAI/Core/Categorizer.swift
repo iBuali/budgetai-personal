@@ -308,7 +308,7 @@ enum Categorizer {
 
             func resolve(_ entry: Entry?) -> (category: SpendCategory, subcategory: SpendCategory?)? {
                 guard let entry, let cat = SpendCategory(rawValue: entry.categoryRaw), cat != .other else { return nil }
-                if let isIncome, !cat.isTransferCategory, entry.isIncome != isIncome { return nil }
+                if let isIncome, cat != .internalTransfer, cat != .visaTransfer, entry.isIncome != isIncome { return nil }
                 let sub = entry.subcategoryRaw.flatMap(SpendCategory.init(rawValue:))
                 return (cat, sub)
             }
@@ -411,7 +411,7 @@ enum Categorizer {
                 guard tx.category != .other, tx.category != .internalTransfer, tx.category != .visaTransfer else { continue }
                 if TransactionRuleStore.shared.wasClassifiedByDisabledRule(tx) { continue }
                 if let txIBAN = tx.smsRecipientSuffix?.filter(\.isNumber), !txIBAN.isEmpty, txIBAN == cleanIBAN {
-                    if let isIncome, !tx.category.isTransferCategory, tx.isIncome != isIncome { continue }
+                    if let isIncome, tx.isIncome != isIncome { continue }
                     // Ignore default unedited .transfers/.transferIn unless the user explicitly changed it
                     if tx.category == .transfers || tx.category == .transferIn { continue }
                     return (tx.category, tx.subcategory)
@@ -741,13 +741,18 @@ enum SMSParser {
             .compactMap { lines -> [String]? in
                 let nonEmpty = lines.filter { !$0.isEmpty }
                 guard !nonEmpty.isEmpty else { return nil }
-                // If a paragraph has multiple lines where 2+ lines independently contain a transaction amount,
+                // If a paragraph has multiple lines where 2+ lines independently contain a transaction amount
+                // (ignoring continuation metadata lines like "Balance BHD..." or "Ref: ..."),
                 // split those lines into separate SMS chunks even when there was no blank line between them.
-                let linesWithAmounts = nonEmpty.filter { amount(in: $0) != nil }
+                let isContinuationMeta: (String) -> Bool = { line in
+                    let lower = line.trimmingCharacters(in: .whitespaces).lowercased()
+                    return lower.range(of: #"^(?:balance|avail\.?\s*bal|available\s+balance|ref(?:erence)?\.?\s*[:#]?|enquiry|tel\b|date\b|time\b|vat\b|رصيد|الرصيد|المرجع|للاستفسار|هاتف)"#, options: .regularExpression) != nil
+                }
+                let linesWithAmounts = nonEmpty.filter { !isContinuationMeta($0) && amount(in: $0) != nil }
                 if nonEmpty.count > 1 && linesWithAmounts.count > 1 {
                     var subChunks: [String] = []
                     for line in nonEmpty {
-                        if amount(in: line) != nil || subChunks.isEmpty {
+                        if (!isContinuationMeta(line) && amount(in: line) != nil) || subChunks.isEmpty {
                             subChunks.append(line)
                         } else {
                             subChunks[subChunks.count - 1] += "\n" + line
@@ -1966,6 +1971,32 @@ enum SMSParser {
             return fallbackIsIncome ? .credit : .debit
         }
         return .unknown
+    }
+
+    /// True when the SMS/text unmistakably describes an outgoing debit, withdrawal, fee, or outgoing Fawri+ transfer
+    /// (and does NOT describe receiving money into the user's account).
+    static func isExplicitOutgoingDebitSMS(_ rawText: String) -> Bool {
+        let lower = normalizeText(rawText).replacingOccurrences(of: "\n", with: " ").lowercased()
+        guard !lower.isEmpty else { return false }
+        let hasIncomingReceipt = lower.range(of: #"\breceived\s+(?:a\s+|from\b|in\b|into\b)|has\s+been\s+credited\s+to\s+your|\bcredited\s+to\s+(?:your\s+)?(?:[a-z]{3}\s+)?(?:a/c|acct|acc|ac|account|iban)(?!\s+ending)|تم إيداع|تم ايداع|تم استلام|وارد لحسابك"#, options: .regularExpression) != nil
+        if hasIncomingReceipt { return false }
+        return lower.range(of: #"\b(?:debited\s+from|has\s+been\s+debited|outgoing\s+charges|inc\s+vat|was\s+credited\s+to\s+iban\s+ending|fawri\+?\s+transfer\s+of\b.*\bto\b)\b|تم خصم|خصم مبلغ"#, options: .regularExpression) != nil
+    }
+
+    /// True when two SMS messages from the same reference/time represent an outgoing Fawri+/bank transfer
+    /// paired with its bank debit/fee alert (e.g. `Outgoing Charges on Fawri+ ... inc VAT` + `Fawri+ transfer ... is completed`),
+    /// so they must be merged into ONE withdrawal transaction and never turned into an internal transfer.
+    static func isOutgoingFeeOrDebitPair(raw1: String, raw2: String) -> Bool {
+        let l1 = normalizeText(raw1).replacingOccurrences(of: "\n", with: " ").lowercased()
+        let l2 = normalizeText(raw2).replacingOccurrences(of: "\n", with: " ").lowercased()
+        guard !l1.isEmpty, !l2.isEmpty else { return false }
+        let feeCue = #"\b(?:outgoing\s+charges|inc\.?\s*vat|bank\s+charges?|transfer\s+fee|service\s+charge|commission)\b|رسوم|عمولة"#
+        let hasFeeCue = l1.range(of: feeCue, options: .regularExpression) != nil
+            || l2.range(of: feeCue, options: .regularExpression) != nil
+        guard hasFeeCue else { return false }
+        let bothNotIncoming = analyzeTransferLegDirection(in: raw1) != .credit
+            && analyzeTransferLegDirection(in: raw2) != .credit
+        return bothNotIncoming && (isExplicitOutgoingDebitSMS(raw1) || isExplicitOutgoingDebitSMS(raw2))
     }
 
     /// Formats the combined "SMS sender bank" string including both banks from two merged SMS messages (e.g. "BisB · ila").

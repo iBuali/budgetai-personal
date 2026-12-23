@@ -18,6 +18,9 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
     var isFetching = false
     var lastError: String?
     private var continuation: CheckedContinuation<CLLocation?, Never>?
+    private var lastGeocodedLocation: CLLocation?
+    private var lastGeocodedResult: TransactionLocationData?
+    private var lastGeocodedAt: Date?
 
     override init() {
         super.init()
@@ -97,6 +100,21 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
         var placeName = fallbackPlaceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var addressParts: [String] = []
 
+        // Fast-path cache for rapid back-to-back SMS from the same spot (avoids CLGeocoder throttling).
+        if let prevLoc = lastGeocodedLocation,
+           let prevResult = lastGeocodedResult,
+           let prevTime = lastGeocodedAt,
+           abs(prevTime.timeIntervalSinceNow) < 120,
+           prevLoc.distance(from: location) < 100 {
+            let resolvedName = (!placeName.isEmpty && !isGenericPlaceName(placeName)) ? placeName : prevResult.name
+            return TransactionLocationData(
+                name: resolvedName,
+                address: prevResult.address,
+                latitude: location.coordinate.latitude,
+                longitude: location.coordinate.longitude
+            )
+        }
+
         let placemark: CLPlacemark? = await withTaskGroup(of: CLPlacemark?.self) { group in
             group.addTask {
                 let geocoder = CLGeocoder()
@@ -141,12 +159,18 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
             placeName = "Purchase Location"
         }
 
-        return TransactionLocationData(
+        let result = TransactionLocationData(
             name: placeName,
             address: addressParts.isEmpty ? nil : addressParts.joined(separator: ", "),
             latitude: location.coordinate.latitude,
             longitude: location.coordinate.longitude
         )
+        if placemark != nil {
+            lastGeocodedLocation = location
+            lastGeocodedResult = result
+            lastGeocodedAt = Date()
+        }
+        return result
     }
 
     private func isGenericPlaceName(_ name: String) -> Bool {

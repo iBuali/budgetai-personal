@@ -14,6 +14,7 @@ struct SharedExpenseTransactionSection: View {
     @Environment(AppState.self) private var appState
     @AppStorage(Keys.currency) private var currency = "BHD"
     @AppStorage(Keys.sharedExpenseIntelligenceEnabled) private var enabled = true
+    @AppStorage(Keys.transactionReviewEnabled) private var transactionReviewEnabled = true
 
     private let adjustmentStore = SharedExpenseAdjustmentStore.shared
     private let memoryStore = SharedExpenseMemoryStore.shared
@@ -354,14 +355,20 @@ struct SharedExpenseTransactionSection: View {
         Button {
             adjustmentStore.setMonitoredForReview(tx.id, monitored: !isMonitored)
             Ledger.notifyDataChanged()
-            appState.show(isMonitored ? "Removed from Review section" : "Added to Review to monitor reimbursement")
+            if isMonitored {
+                appState.show(transactionReviewEnabled ? "Removed from Review section" : "Stopped monitoring reimbursement")
+            } else {
+                appState.show(transactionReviewEnabled ? "Added to Review to monitor reimbursement" : "Marked as Shared · Waiting")
+            }
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: isMonitored ? "clock.badge.checkmark.fill" : "clock.badge.questionmark")
                 Text(
                     isMonitored
-                        ? "In Review (Tap to Remove)"
-                        : (waitingAmount != nil ? "Keep in Review Until Received" : "Add to Review (Decide / Monitor Later)")
+                        ? (transactionReviewEnabled ? "In Review (Tap to Remove)" : "Shared · Waiting (Tap to Stop)")
+                        : (transactionReviewEnabled
+                            ? (waitingAmount != nil ? "Keep in Review Until Received" : "Add to Review (Decide / Monitor Later)")
+                            : (waitingAmount != nil ? "Keep Marked Waiting Until Received" : "Mark as Waiting for Reimbursement"))
                 )
                 .font(.subheadline.weight(.medium))
             }
@@ -430,6 +437,7 @@ struct SharedExpenseCenterView: View {
     @Query(sort: \MoneyTransaction.date, order: .reverse) private var transactions: [MoneyTransaction]
     @AppStorage(Keys.currency) private var currency = "BHD"
     @AppStorage(Keys.sharedExpenseIntelligenceEnabled) private var enabled = true
+    @AppStorage(Keys.transactionReviewEnabled) private var transactionReviewEnabled = true
 
     private let adjustmentStore = SharedExpenseAdjustmentStore.shared
     private let memoryStore = SharedExpenseMemoryStore.shared
@@ -508,6 +516,68 @@ struct SharedExpenseCenterView: View {
                                     .padding(.vertical, 6)
                                     .background(Theme.negative.opacity(0.12), in: Capsule())
                                     .foregroundStyle(Theme.negative)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
+                let monitoredTransactions = transactions.filter { adjustmentStore.isMonitoredForReview($0.id) }
+                Section("Waiting for Reimbursement (\(monitoredTransactions.count))") {
+                    if monitoredTransactions.isEmpty {
+                        Text("No shared expenses currently waiting for reimbursement.")
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.secondaryInk)
+                    } else {
+                        ForEach(monitoredTransactions) { tx in
+                            VStack(alignment: .leading, spacing: 8) {
+                                NavigationLink {
+                                    TransactionDetailView(tx: tx)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(tx.merchant.isEmpty ? tx.displayCategory.title : tx.merchant)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(Theme.ink)
+                                            Text("\(tx.displayCategory.title) · \(tx.date.formatted(date: .abbreviated, time: .omitted))")
+                                                .font(.caption)
+                                                .foregroundStyle(Theme.secondaryInk)
+                                        }
+                                        Spacer()
+                                        Text(Money.format(tx.amount, currency))
+                                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(Theme.ink)
+                                    }
+                                }
+
+                                HStack(spacing: 8) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "person.2.fill")
+                                            .font(.caption2.weight(.bold))
+                                        Text("Shared · Waiting")
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    .foregroundStyle(Theme.warning)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Theme.warning.opacity(0.14), in: Capsule())
+
+                                    Spacer()
+
+                                    Button("Stop Monitoring") {
+                                        withAnimation {
+                                            adjustmentStore.setMonitoredForReview(tx.id, monitored: false)
+                                            Ledger.notifyDataChanged()
+                                        }
+                                        appState.show("Stopped monitoring reimbursement")
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(Theme.positive.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(Theme.positive)
                                     .buttonStyle(.plain)
                                 }
                             }

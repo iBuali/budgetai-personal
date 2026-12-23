@@ -89,10 +89,9 @@ struct CategoriesView: View {
                 Text(category.title)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(Theme.ink)
-                if !category.isBuiltIn {
-                    Text("Custom").font(.caption2).foregroundStyle(Theme.secondaryInk)
-                } else if customModel != nil {
-                    Text("Modified").font(.caption2).foregroundStyle(Theme.cobalt)
+                let isEssential = customModel?.isEssential ?? category.isEssential
+                if isEssential {
+                    Text("Essential").font(.caption2).foregroundStyle(Theme.cobalt)
                 }
             }
             Spacer()

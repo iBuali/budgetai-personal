@@ -91,6 +91,7 @@ struct TransactionsView: View {
     @Query(sort: \Account.createdAt) private var accounts: [Account]
     @AppStorage(Keys.currency) private var currency = "BHD"
     @AppStorage(Keys.cycleStartDay) private var cycleStartDay = 1
+    @AppStorage(Keys.transactionReviewEnabled) private var transactionReviewEnabled = true
     @State private var query = ""
     @State private var filters = TxFilterState()
     @State private var mode: TxViewMode = .list
@@ -112,6 +113,7 @@ struct TransactionsView: View {
         hasher.combine(query)
         hasher.combine(mode.rawValue)
         hasher.combine(cycleStartDay)
+        hasher.combine(transactionReviewEnabled)
         hasher.combine(SharedExpenseAdjustmentStore.shared.monitoredReviewTransactionIDs.count)
         return hasher.finalize()
     }
@@ -152,20 +154,29 @@ struct TransactionsView: View {
 
         for tx in transactions {
             let isMonitoredShared = SharedExpenseAdjustmentStore.shared.isMonitoredForReview(tx.id)
-            if tx.isPending {
-                snap.pending.append(tx)
-                snap.needsReview.append(tx)
-            } else if tx.isPossibleDuplicate || isMonitoredShared {
-                snap.needsReview.append(tx)
+            let isSystemReviewItem = tx.isPending || tx.isPossibleDuplicate || tx.needsBillReview || tx.hasRuleConflict
+            // When Transaction Review is turned off, hide all review-only transactions (pending / duplicate / bill review / rule conflict)
+            // while keeping normal approved transactions (including user-tracked Shared Expense items) visible.
+            if !transactionReviewEnabled && isSystemReviewItem {
+                continue
+            }
+            if transactionReviewEnabled {
+                if tx.isPending {
+                    snap.pending.append(tx)
+                    snap.needsReview.append(tx)
+                } else if tx.isPossibleDuplicate || isMonitoredShared {
+                    snap.needsReview.append(tx)
+                }
             }
 
             if !snap.hasUncategorizedOther && tx.categoryRaw == SpendCategory.other.rawValue && !tx.isIncome {
                 snap.hasUncategorizedOther = true
             }
 
+            let effectiveKind: TxFilter = (!transactionReviewEnabled && filters.kind == .review) ? .all : filters.kind
             let passesKindScope: Bool = {
-                switch filters.kind {
-                case .review: return tx.isPending || tx.isPossibleDuplicate || tx.needsBillReview || tx.hasRuleConflict || isMonitoredShared
+                switch effectiveKind {
+                case .review: return isSystemReviewItem || isMonitoredShared
                 case .all: return true
                 case .income, .expenses, .transfers: return !tx.isPending
                 }
@@ -232,7 +243,7 @@ struct TransactionsView: View {
 
                 List {
 
-                if filters.kind == .review {
+                if transactionReviewEnabled && filters.kind == .review {
                     if currentFiltered.isEmpty {
                         Section {
                             HStack(spacing: 12) {
@@ -298,7 +309,7 @@ struct TransactionsView: View {
                             }
                         }
                     }
-                } else if filters.kind == .all && !currentNeedsReview.isEmpty && query.isEmpty {
+                } else if transactionReviewEnabled && filters.kind == .all && !currentNeedsReview.isEmpty && query.isEmpty {
                     Section {
                         Button {
                             withAnimation(.snappy) { filters.kind = .review }
@@ -443,15 +454,22 @@ struct TransactionsView: View {
             .onChange(of: currentSnapshotKey) { _, _ in
                 refreshSnapshotIfNeeded()
             }
-            .sensoryFeedback(.success, trigger: approvedTick)
+            .onChange(of: transactionReviewEnabled) { _, enabled in
+            if !enabled && filters.kind == .review {
+                withAnimation(.snappy) { filters.kind = .all }
+            }
+            lastSnapshotKey = nil
+        }
+        .sensoryFeedback(.success, trigger: approvedTick)
             .sensoryFeedback(.selection, trigger: mode)
         }
     }
 
     private func applyRequestedFilterIfNeeded() {
         guard let requested = appState.requestedTransactionsFilter else { return }
+        let safeKind: TxFilter = (!transactionReviewEnabled && requested == .review) ? .all : requested
         withAnimation(.snappy) {
-            filters = TxFilterState(kind: requested, range: requested == .review ? .all : .thisCycle)
+            filters = TxFilterState(kind: safeKind, range: safeKind == .review ? .all : .thisCycle)
             mode = .list
         }
         appState.requestedTransactionsFilter = nil
@@ -517,8 +535,8 @@ struct TransactionsView: View {
                 Button {
                     SharedExpenseAdjustmentStore.shared.setMonitoredForReview(tx.id, monitored: false)
                     Ledger.notifyDataChanged()
-                    appState.show("Removed from Review")
-                } label: { Label("Done Reviewing", systemImage: "checkmark.circle") }
+                    appState.show(transactionReviewEnabled ? "Removed from Review" : "Stopped monitoring reimbursement")
+                } label: { Label(transactionReviewEnabled ? "Done Reviewing" : "Stop Monitoring", systemImage: "checkmark.circle") }
                 .tint(Theme.positive)
             }
         }
@@ -637,8 +655,9 @@ struct TransactionsView: View {
     }
 
     private func chips(needsReviewCount: Int) -> some View {
-        HStack(spacing: 2) {
-            ForEach(TxFilter.allCases) { f in
+        let visibleFilters = TxFilter.allCases.filter { transactionReviewEnabled || $0 != .review }
+        return HStack(spacing: 2) {
+            ForEach(visibleFilters) { f in
                 let isSelected = filters.kind == f
                 Button {
                     withAnimation(.snappy) { filters.kind = f }
@@ -889,6 +908,7 @@ struct TransactionCalendar: View {
 struct TransactionFilterSheet: View {
     @Binding var filters: TxFilterState
     let accounts: [Account]
+    @AppStorage(Keys.transactionReviewEnabled) private var transactionReviewEnabled = true
     @Environment(\.dismiss) private var dismiss
     @State private var draft = TxFilterState()
 
@@ -915,7 +935,7 @@ struct TransactionFilterSheet: View {
                 }
                 Section("Type") {
                     Picker("Type", selection: $draft.kind) {
-                        ForEach(TxFilter.allCases) { Text($0.rawValue).tag($0) }
+                        ForEach(TxFilter.allCases.filter { transactionReviewEnabled || $0 != .review }) { Text($0.rawValue).tag($0) }
                     }
                     .pickerStyle(.segmented)
                 }
@@ -1043,7 +1063,8 @@ struct TransactionDetailView: View {
     }
 
     private var resolvedTransferParties: (senderSuffix: String?, recipientSuffix: String?, isIncoming: Bool) {
-        let actualIncoming = tx.isIncome || tx.isTransferIn
+        let isExplicitOutgoing = tx.rawText.map { SMSParser.isExplicitOutgoingDebitSMS($0) } ?? false
+        let actualIncoming = !isExplicitOutgoing && (tx.isIncome || tx.isTransferIn)
         if let raw = tx.rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             let parts = raw.components(separatedBy: "\n\n---\n\n")
             if parts.count >= 2, let firstRaw = parts.first {
@@ -1119,6 +1140,13 @@ struct TransactionDetailView: View {
                 return tokenDisplay
             }
             if let matchedDest {
+                if !isAccountTransfer,
+                   let sSuf = parties.senderSuffix, !sSuf.isEmpty,
+                   let rSuf = suffix4, !rSuf.isEmpty,
+                   sSuf == rSuf,
+                   matchedDest.id == account?.id {
+                    return "—"
+                }
                 return "\(matchedDest.name) · \(tokenDisplay)"
             }
             if !parties.isIncoming, let recipName = tx.counterpartyRecipientName ?? tx.recipientBankName, !recipName.isEmpty {

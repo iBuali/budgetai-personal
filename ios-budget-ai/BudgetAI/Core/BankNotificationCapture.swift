@@ -1050,14 +1050,22 @@ enum TransactionEnrichmentEngine {
 
     static func allReferences(on tx: MoneyTransaction) -> [String] {
         var refs: [String] = []
-        if let s = tx.smsReference?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-            refs.append(s)
+        func appendUnique(_ raw: String?) {
+            guard let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else { return }
+            if !refs.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+                refs.append(clean)
+            }
         }
+        appendUnique(tx.smsReference)
         if let n = tx.notificationReference?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
             for part in n.components(separatedBy: ",") {
-                let clean = part.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !clean.isEmpty && !refs.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
-                    refs.append(clean)
+                appendUnique(part)
+            }
+        }
+        if let raw = tx.rawText, !raw.isEmpty {
+            for chunk in raw.components(separatedBy: "\n\n---\n\n") {
+                if let ref = SMSParser.referenceNumber(in: chunk) {
+                    appendUnique(ref)
                 }
             }
         }

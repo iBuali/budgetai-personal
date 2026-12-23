@@ -441,8 +441,28 @@ enum Ledger {
 
     /// Extracts the normalized SMS reference code for a transaction (from `smsReference` or `rawText`).
     static func effectiveReference(for tx: MoneyTransaction) -> String? {
-        if let direct = tx.smsReference?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+        let direct = tx.smsReference?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedBankRef: String? = {
+            guard let raw = tx.rawText, !raw.isEmpty else { return nil }
+            for chunk in raw.components(separatedBy: "\n\n---\n\n") {
+                if let ref = SMSParser.referenceNumber(in: chunk)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !ref.isEmpty,
+                   TransactionEnrichmentEngine.benefitPayCoreID(of: ref) == nil {
+                    return ref
+                }
+            }
+            return nil
+        }()
+        if let direct, !direct.isEmpty {
+            // Never let a BenefitPay gateway ID shadow a real bank EFTS reference present in rawText.
+            if TransactionEnrichmentEngine.benefitPayCoreID(of: direct) != nil, let parsedBankRef {
+                return parsedBankRef
+            }
             return direct
+        }
+        if let parsedBankRef {
+            tx.smsReference = parsedBankRef
+            return parsedBankRef
         }
         if let raw = tx.rawText, let parsedRef = SMSParser.referenceNumber(in: raw)?.trimmingCharacters(in: .whitespacesAndNewlines), !parsedRef.isEmpty {
             tx.smsReference = parsedRef

@@ -24,6 +24,7 @@ enum Keys {
     static let netWorthChartExcludedAccounts = "netWorthChartExcludedAccounts"
     static let appearanceMode = "appearanceMode"
     static let sharedExpenseIntelligenceEnabled = "sharedExpenseIntelligenceEnabled"
+    static let transactionReviewEnabled = "transactionReviewEnabled"
     static let timeMachineMainAccountID = "timeMachineMainAccountID"
     static let timeMachineAccountIDs = "timeMachineAccountIDs"
     static let timeMachineExcludedAccounts = "timeMachineExcludedAccounts"
@@ -39,6 +40,7 @@ enum AppSettings {
     static var smsAutoApprove: Bool { UserDefaults.standard.object(forKey: Keys.smsAutoApprove) as? Bool ?? true }
     static var smsSyncBalance: Bool { UserDefaults.standard.object(forKey: Keys.smsSyncBalance) as? Bool ?? true }
     static var sharedExpenseIntelligenceEnabled: Bool { UserDefaults.standard.object(forKey: Keys.sharedExpenseIntelligenceEnabled) as? Bool ?? true }
+    static var transactionReviewEnabled: Bool { UserDefaults.standard.object(forKey: Keys.transactionReviewEnabled) as? Bool ?? true }
     /// Empty string means "detect automatically".
     static var smsAccountID: UUID? { UUID(uuidString: UserDefaults.standard.string(forKey: Keys.smsAccountID) ?? "") }
     /// Legacy single main account key kept in sync with `timeMachineAccountIDs.first`.

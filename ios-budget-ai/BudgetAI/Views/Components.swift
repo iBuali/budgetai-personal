@@ -583,6 +583,18 @@ struct TransactionRow: View {
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
                     .background(Theme.cobalt.opacity(0.14), in: Capsule())
+                } else if SharedExpenseAdjustmentStore.shared.isMonitoredForReview(tx.id) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "person.2.fill")
+                            .font(.caption2.weight(.bold))
+                        Text("Shared · Waiting")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Theme.warning)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Theme.warning.opacity(0.14), in: Capsule())
                 } else {
                     HStack(spacing: 4) {
                         Text(subtitle)

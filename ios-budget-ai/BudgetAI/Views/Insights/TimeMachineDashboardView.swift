@@ -79,7 +79,8 @@ struct TimeMachineDashboardView: View {
             visaTransactions: visaTransactions,
             excludedEventIDs: excludedEventIDs,
             excludedReviewIDs: SharedExpenseAdjustmentStore.shared.monitoredReviewTransactionIDs,
-            aiSeasonalEvents: aiSeasonalEvents
+            aiSeasonalEvents: aiSeasonalEvents,
+            allRegisteredBills: bills
         )
         let graphGroups = FinancialProjectionEngine.groupEvents(
             projection.events,
@@ -89,7 +90,7 @@ struct TimeMachineDashboardView: View {
         let listGroups = FinancialProjectionEngine.groupEvents(
             projection.allEvents,
             period: period,
-            mergeCategoriesUnderBills: true
+            mergeCategoriesUnderBills: false
         )
         let activeBuyNowAmount = buyNowAmount
         let buyNowVerdict: BuyNowQuickVerdict? = (activeBuyNowAmount > 0.0005 && projection.hasSufficientData)
@@ -640,7 +641,7 @@ struct TimeMachineDashboardView: View {
     ) -> some View {
         let previewDrop = buyNowVerdict?.amount ?? 0
         let hasPreview = previewDrop > 0.0005
-        let markerGroups = Array(graphGroups.prefix(24))
+        let markerGroups = Array(graphGroups.filter { $0.primaryKind != .recurringExpense }.prefix(24))
         let activeDate = selectedDate ?? pinnedDate
         let scrubbedPoint: ProjectionTimelinePoint? = {
             guard let sel = activeDate else { return nil }
@@ -734,14 +735,23 @@ struct TimeMachineDashboardView: View {
                         }
                         Spacer()
                         if let hovered = hoveredPrimary, !pt.isActual {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
                                 Image(systemName: hovered.symbol)
                                     .font(.caption2.weight(.bold))
                                     .foregroundStyle(eventColor(hovered.primaryKind))
-                                Text(hovered.title)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(Theme.secondaryInk)
-                                    .lineLimit(1)
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text(hovered.title)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Theme.secondaryInk)
+                                        .lineLimit(1)
+                                    if hovered.totalAmount > 0.005 {
+                                        let signedAmt = hovered.totalSignedImpact != 0 ? hovered.totalSignedImpact : -hovered.totalAmount
+                                        Text(Money.format(signedAmt, currency, signed: true))
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                            .foregroundStyle(signedAmt > 0 ? Theme.positive : Theme.negative)
+                                            .lineLimit(1)
+                                    }
+                                }
                             }
                         }
                     }

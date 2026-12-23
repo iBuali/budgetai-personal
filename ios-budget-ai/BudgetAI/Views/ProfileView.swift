@@ -19,6 +19,7 @@ struct ProfileView: View {
     @AppStorage(Keys.cycleStartDay) private var cycleStartDay = 1
     @AppStorage(Keys.appearanceMode) private var appearanceModeRaw = AppAppearanceMode.automatic.rawValue
     @AppStorage(Keys.sharedExpenseIntelligenceEnabled) private var sharedExpenseIntelligence = true
+    @AppStorage(Keys.transactionReviewEnabled) private var transactionReviewEnabled = true
     @Query private var customCategories: [CustomCategory]
     @State private var confirmSample = false
     @State private var confirmErase = false
@@ -134,8 +135,9 @@ struct ProfileView: View {
                     if sharedExpenseIntelligence {
                         NavigationLink { SharedExpenseCenterView() } label: {
                             let pending = SharedExpenseAdjustmentStore.shared.pendingSuggestions.count
+                            let waiting = SharedExpenseAdjustmentStore.shared.monitoredReviewTransactionIDs.count
                             let active = SharedExpenseAdjustmentStore.shared.activeAdjustments.count
-                            let badge = pending > 0 ? "\(pending) to review" : (active > 0 ? "\(active) active" : "Ready")
+                            let badge = pending > 0 ? "\(pending) to review" : (waiting > 0 ? "\(waiting) waiting" : (active > 0 ? "\(active) active" : "Ready"))
                             row("Shared Expenses & Memory", "person.2.fill", Theme.positive, value: badge)
                         }
                     }
@@ -143,6 +145,20 @@ struct ProfileView: View {
                     Text("AI")
                 } footer: {
                     Text("AI features run on your own Google Gemini account. Shared Expense Intelligence can be disabled anytime without changing your bank transactions or rules.")
+                }
+
+                Section {
+                    Toggle(isOn: $transactionReviewEnabled) {
+                        row("Transaction review", "eye.trianglebadge.exclamationmark", Theme.warning)
+                    }
+                    .onChange(of: transactionReviewEnabled) { _, on in
+                        Ledger.notifyDataChanged()
+                        appState.show(on ? "Transaction review enabled" : "Transaction review hidden")
+                    }
+                } header: {
+                    Text("Transactions")
+                } footer: {
+                    Text("When turned off, the Review filter and system review items are hidden from Transactions. Shared expenses marked as waiting stay visible in All/Expenses with a Shared · Waiting badge and are managed in Shared Expenses & Memory.")
                 }
 
                 Section("Security") {

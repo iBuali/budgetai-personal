@@ -562,7 +562,10 @@ enum FinancialProjectionEngine {
         sharedExpenseOverlay: SharedExpenseOverlay? = nil
     ) -> Finance {
         let selectedIDs = Set(selectedAccounts.map(\.id))
-        let primaryLiquidID = accounts.first(where: { $0.kind == .bank })?.id
+        let configuredMainBankID = UUID(uuidString: UserDefaults.standard.string(forKey: Keys.timeMachineMainAccountID) ?? "")
+        let primaryLiquidID = configuredMainBankID
+            ?? selectedAccounts.first(where: { $0.kind == .bank })?.id
+            ?? accounts.first(where: { $0.kind == .bank })?.id
             ?? accounts.first(where: { $0.kind.isLiquid })?.id
         let isPrimaryIncluded = primaryLiquidID.map { selectedIDs.contains($0) } ?? false
 
@@ -659,7 +662,12 @@ enum FinancialProjectionEngine {
             case .plannedSavings, .goalDeadline:
                 return GroupMeta(key: "savings", title: "Savings & Goals", symbol: "target", kind: .plannedSavings)
             case .seasonalRamadan, .seasonalEid:
-                return GroupMeta(key: "seasonal", title: "Seasonal & Holidays", symbol: "moon.stars.fill", kind: .seasonalRamadan)
+                return GroupMeta(
+                    key: "seasonal-\(ev.id)",
+                    title: ev.title,
+                    symbol: ev.kind == .seasonalRamadan ? "moon.stars.fill" : "sparkles",
+                    kind: ev.kind
+                )
             case .upcomingBill, .recurringExpense, .scheduledExpense:
                 if mergeCategoriesUnderBills {
                     return GroupMeta(key: "bills_subscriptions", title: "Bills & Subscriptions", symbol: "doc.text.fill", kind: .upcomingBill)
@@ -724,7 +732,8 @@ enum FinancialProjectionEngine {
         visaTransactions: [MoneyTransaction] = [],
         excludedEventIDs: Set<String> = [],
         excludedReviewIDs: Set<UUID> = [],
-        aiSeasonalEvents: [FinancialProjectionEvent] = []
+        aiSeasonalEvents: [FinancialProjectionEvent] = [],
+        allRegisteredBills: [Bill]? = nil
     ) -> FinancialProjectionResult {
         let cal = Calendar.current
         let now = f.now
@@ -774,11 +783,12 @@ enum FinancialProjectionEngine {
 
         // Detect unregistered recurring expenses (exclude any already tracked as Bills to prevent double-counting)
         let recurringCandidatesAll = f.recurringCandidates()
+        let billsForRecurringDedup = allRegisteredBills ?? f.bills
         func matchesRegisteredBill(_ cand: RecurringCandidate) -> Bool {
             let ck = Finance.merchantKey(cand.name)
             guard !ck.isEmpty else { return false }
             let cTokens = Set(ck.split(separator: " ").map(String.init).filter { $0.count >= 3 })
-            for bill in f.bills {
+            for bill in billsForRecurringDedup {
                 let bk = Finance.merchantKey(bill.name)
                 if bk.isEmpty { continue }
                 if bk == ck || bk.contains(ck) || ck.contains(bk) {
@@ -788,7 +798,7 @@ enum FinancialProjectionEngine {
                 if !cTokens.isEmpty && !bTokens.isEmpty && !cTokens.isDisjoint(with: bTokens) {
                     return true
                 }
-                if bill.category == cand.category && bill.amount > 0 && abs(bill.amount - cand.amount) / bill.amount <= 0.15 {
+                if bill.category == cand.category && bill.amount > 0 && abs(bill.amount - cand.amount) / bill.amount <= 0.25 {
                     return true
                 }
             }
@@ -1071,11 +1081,18 @@ enum FinancialProjectionEngine {
         // E. Planned Savings Contributions & Savings Goal Deadlines (reflects live transactions toward goals)
         var linkedAllTimeByGoal: [UUID: Double] = [:]
         var linkedCycleByGoal: [UUID: Double] = [:]
+        var latestPriorDateByGoal: [UUID: Date] = [:]
         for tx in f.transactions where !tx.isPending {
             guard let gid = tx.goalID, tx.amount > 0 else { continue }
             linkedAllTimeByGoal[gid, default: 0] += tx.amount
             if cycleInterval.contains(tx.date) {
                 linkedCycleByGoal[gid, default: 0] += tx.amount
+            } else if tx.date < cycleInterval.start {
+                if let prev = latestPriorDateByGoal[gid] {
+                    if tx.date > prev { latestPriorDateByGoal[gid] = tx.date }
+                } else {
+                    latestPriorDateByGoal[gid] = tx.date
+                }
             }
         }
 
@@ -1089,7 +1106,29 @@ enum FinancialProjectionEngine {
                 let paidThisCycle = max(goal.contributedThisMonth(now: now), linkedCycleByGoal[goal.id] ?? 0)
                 let remCurrent = max(0, goal.monthlyCommitment - paidThisCycle)
                 if remCurrent > 0.005 {
-                    let date0 = min(horizonEnd, cal.date(byAdding: .day, value: 7, to: today) ?? horizonEnd)
+                    let date0: Date = {
+                        if let priorTxDate = latestPriorDateByGoal[goal.id] {
+                            let priorDay = cal.component(.day, from: priorTxDate)
+                            // Map previous month's payment day into the current pay cycle.
+                            var candidate: Date? = nil
+                            var cursor = cal.startOfDay(for: cycleInterval.start)
+                            while cursor <= horizonEnd {
+                                if cal.component(.day, from: cursor) == priorDay {
+                                    candidate = cursor
+                                    break
+                                }
+                                guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
+                                cursor = next
+                            }
+                            if let candidate {
+                                return min(horizonEnd, max(today, candidate))
+                            }
+                            if let shifted = cal.date(byAdding: .month, value: 1, to: cal.startOfDay(for: priorTxDate)) {
+                                return min(horizonEnd, max(today, shifted))
+                            }
+                        }
+                        return min(horizonEnd, cal.date(byAdding: .day, value: 7, to: today) ?? horizonEnd)
+                    }()
                     addEvent(FinancialProjectionEvent(
                         id: "save-\(goal.id.uuidString)-0",
                         title: "Save for \(goal.name)",
@@ -1098,7 +1137,9 @@ enum FinancialProjectionEngine {
                         signedImpact: -remCurrent,
                         kind: .plannedSavings,
                         accountOrCategory: goal.name,
-                        explanation: "Remaining monthly savings commitment for \(goal.name) this cycle.",
+                        explanation: latestPriorDateByGoal[goal.id] != nil
+                            ? "Remaining monthly savings commitment for \(goal.name) (scheduled from last month's payment date)."
+                            : "Remaining monthly savings commitment for \(goal.name) this cycle.",
                         isConfirmed: true
                     ), affectsBalance: true)
                 }
@@ -1144,29 +1185,32 @@ enum FinancialProjectionEngine {
             }
         }
 
-        // F. Seasonal Events (Ramadan & Eid Al-Fitr / Eid Al-Adha via Umm al-Qura calendar)
+        // F. Seasonal Events (weighted independently per occasion — NOT merged, NOT capped to one per cycle).
+        // Base is variable spending (discretionary + Visa), excluding fixed bills & savings goals.
         let currentVisaOutflowMonthly = currentVisaBalance / max(1.0, horizonMonths)
-        let usualMonthlyExpenses = expectedMonthlyDiscretionary + monthlyBills + monthlyGoals + avgMonthlyVisaSpend
+        let variableMonthlyExpenses = expectedMonthlyDiscretionary + avgMonthlyVisaSpend
+        let usualMonthlyExpenses = variableMonthlyExpenses + monthlyBills + monthlyGoals
         let baseMonthlyExpenses = usualMonthlyExpenses + monthlyLoans + currentVisaOutflowMonthly
-        let seasonalPredictedExtra = usualMonthlyExpenses > 0 ? usualMonthlyExpenses * 0.10 : 0
-        let seasonalMarkers = upcomingIslamicSeasonalEvents(from: today, to: horizonEnd, predictedAmount: seasonalPredictedExtra, currency: currency)
+        let seasonalBaseMonthly = variableMonthlyExpenses > 0 ? variableMonthlyExpenses : 0
+        let seasonalMarkers = upcomingIslamicSeasonalEvents(from: today, to: horizonEnd, variableMonthlyBase: seasonalBaseMonthly, currency: currency)
         var seasonalTotalInHorizon = 0.0
         for marker in seasonalMarkers {
             addEvent(marker, affectsBalance: marker.signedImpact < -0.0005)
             seasonalTotalInHorizon += abs(marker.signedImpact)
         }
 
-        // Merge cached weekly AI-predicted seasonal occasions (silently skipped if empty or duplicate).
+        // Merge cached weekly AI-predicted seasonal occasions (silently skipped if empty or duplicate within ±3 days).
+        let aiSeasonalAmount = seasonalBaseMonthly * 0.05
         for aiEv in aiSeasonalEvents {
             let aiDay = cal.startOfDay(for: aiEv.date)
             guard aiDay >= today && aiDay <= horizonEnd else { continue }
             let isDup = events.contains {
                 ($0.kind == .seasonalRamadan || $0.kind == .seasonalEid)
-                    && (cal.isDate($0.date, inSameDayAs: aiDay)
+                    && (abs(cal.dateComponents([.day], from: $0.date, to: aiDay).day ?? 99) <= 3
                         || $0.title.caseInsensitiveCompare(aiEv.title) == .orderedSame)
             }
             guard !isDup else { continue }
-            let aiAmt = seasonalPredictedExtra > 0 ? seasonalPredictedExtra : aiEv.amount
+            let aiAmt = aiSeasonalAmount > 0 ? aiSeasonalAmount : aiEv.amount
             let aiImpact = aiAmt > 0 ? -aiAmt : 0
             addEvent(FinancialProjectionEvent(
                 id: aiEv.id,
@@ -1182,80 +1226,124 @@ enum FinancialProjectionEngine {
             seasonalTotalInHorizon += abs(aiImpact)
         }
 
-        // G. Essential Spending Peak-Day Markers (1M only, informational — NOT separated from daily curve to prevent double-counting).
+        // G. Essential Spending History-Based Markers (1M only, informational — NOT separated from daily curve to prevent double-counting).
+        var totalPredictedEssentialInWindow = 0.0
         if period == .oneMonth {
             let essentialPool = (nonBillTxs + recentVisaTxs).filter {
                 $0.category.isEssential && !$0.category.isIncomeCategory && !$0.category.isTransferCategory
             }
             let byCategory = Dictionary(grouping: essentialPool, by: { $0.category })
             let monthTotals = f.spendingTotalsByCategory(in: f.thisMonth)
-            let spanForRate = max(14.0, historySpanDays)
-            let windowDays = Double(max(1, horizonDays + 1))
 
             for (cat, txs) in byCategory {
-                let total90d = txs.reduce(0.0) { $0 + f.sharedExpenseOverlay.effectiveSpendingAmount(for: $1) }
-                guard total90d > 0.005 else { continue }
-
-                // Find most likely day-of-week (most active days, breaking ties by highest total spend).
-                var dayCountByDOW: [Int: Set<Date>] = [:]
+                // Aggregate by active calendar day so multiple small purchases on the same day count as 1 trip.
+                var dailyTotals: [Date: Double] = [:]
+                var dayCountByDOW: [Int: Int] = [:]
                 var spendByDOW: [Int: Double] = [:]
                 for tx in txs {
                     let amt = f.sharedExpenseOverlay.effectiveSpendingAmount(for: tx)
-                    guard amt > 0 else { continue }
+                    guard amt > 0.005 else { continue }
                     let d = cal.startOfDay(for: tx.date)
-                    let dow = cal.component(.weekday, from: d)
-                    dayCountByDOW[dow, default: []].insert(d)
-                    spendByDOW[dow, default: 0] += amt
+                    dailyTotals[d, default: 0] += amt
                 }
-                guard let bestDOW = (1...7).max(by: { lhs, rhs in
-                    let lc = dayCountByDOW[lhs]?.count ?? 0
-                    let rc = dayCountByDOW[rhs]?.count ?? 0
+                let activeDays = dailyTotals.keys.sorted()
+                guard !activeDays.isEmpty else { continue }
+
+                for d in activeDays {
+                    let dow = cal.component(.weekday, from: d)
+                    dayCountByDOW[dow, default: 0] += 1
+                    spendByDOW[dow, default: 0] += dailyTotals[d] ?? 0
+                }
+
+                // Typical single-day spend using outlier-resistant median of active days.
+                let sortedAmounts = activeDays.compactMap { dailyTotals[$0] }.sorted()
+                let medianDaily: Double = {
+                    let n = sortedAmounts.count
+                    if n % 2 == 1 { return sortedAmounts[n / 2] }
+                    return (sortedAmounts[n / 2 - 1] + sortedAmounts[n / 2]) / 2.0
+                }()
+                guard medianDaily > 0.005 else { continue }
+
+                // Real cadence: average gap in days between consecutive active days (clamped to 3...30 days).
+                let avgIntervalDays: Int = {
+                    guard activeDays.count >= 2 else { return 7 }
+                    var gaps: [Int] = []
+                    for idx in 1..<activeDays.count {
+                        let gap = cal.dateComponents([.day], from: activeDays[idx - 1], to: activeDays[idx]).day ?? 0
+                        if gap >= 2 { gaps.append(gap) }
+                    }
+                    guard !gaps.isEmpty else { return 7 }
+                    let avg = Double(gaps.reduce(0, +)) / Double(gaps.count)
+                    return min(30, max(3, Int(avg.rounded())))
+                }()
+
+                let bestDOW = (1...7).max(by: { lhs, rhs in
+                    let lc = dayCountByDOW[lhs] ?? 0
+                    let rc = dayCountByDOW[rhs] ?? 0
                     if lc != rc { return lc < rc }
                     return (spendByDOW[lhs] ?? 0) < (spendByDOW[rhs] ?? 0)
-                }), (dayCountByDOW[bestDOW]?.count ?? 0) > 0 else { continue }
+                })
 
-                // Pick at most 1 peak day per week matching bestDOW with >= 5-day spacing (prevents clustering/daily spam).
-                var peakDates: [Date] = []
-                var cursor = today
-                while cursor <= horizonEnd {
-                    if cal.component(.weekday, from: cursor) == bestDOW {
-                        if let last = peakDates.last {
-                            let gap = cal.dateComponents([.day], from: last, to: cursor).day ?? 0
-                            if gap >= 5 { peakDates.append(cursor) }
-                        } else {
-                            peakDates.append(cursor)
+                // Project future occurrence dates starting from (lastActiveDay + avgIntervalDays) forward.
+                var projectedDates: [Date] = []
+                let lastActive = activeDays.last ?? today
+                var nextDate = cal.date(byAdding: .day, value: avgIntervalDays, to: lastActive) ?? today
+                while nextDate < today {
+                    guard let advanced = cal.date(byAdding: .day, value: avgIntervalDays, to: nextDate) else { break }
+                    nextDate = advanced
+                }
+                while nextDate <= horizonEnd && projectedDates.count < 12 {
+                    var candidate = nextDate
+                    // Nudge ±1 day toward most frequent weekday for natural cadence when interval >= 5 days.
+                    if avgIntervalDays >= 5, let bestDOW {
+                        for delta in [-1, 1] {
+                            if let shifted = cal.date(byAdding: .day, value: delta, to: nextDate),
+                               shifted >= today, shifted <= horizonEnd,
+                               cal.component(.weekday, from: shifted) == bestDOW {
+                                candidate = shifted
+                                break
+                            }
                         }
                     }
-                    guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
-                    cursor = next
+                    if let last = projectedDates.last {
+                        let gap = cal.dateComponents([.day], from: last, to: candidate).day ?? 0
+                        if gap >= max(2, avgIntervalDays - 2) { projectedDates.append(candidate) }
+                    } else {
+                        projectedDates.append(candidate)
+                    }
+                    guard let advanced = cal.date(byAdding: .day, value: avgIntervalDays, to: nextDate) else { break }
+                    nextDate = advanced
                 }
-                guard !peakDates.isEmpty else { continue }
+                guard !projectedDates.isEmpty else { continue }
 
-                // Amount: use remaining Budget if configured for this essential category; otherwise 90-day pace.
+                let catTotalPredicted = medianDaily * Double(projectedDates.count)
+                totalPredictedEssentialInWindow += catTotalPredicted
+
+                // Compare predicted total against remaining budget (as a guide/warning, NOT dividing budget blindly).
                 let matchingBudget = f.budgets.first(where: { $0.limit > 0 && $0.includes(cat) })
-                let expectedTotalForWindow: Double
-                let sourceNote: String
+                let budgetNote: String
                 if let b = matchingBudget {
                     let spentThisCycle = Set(b.categories.map(\.rawValue)).reduce(0.0) { $0 + (monthTotals[$1] ?? 0) }
-                    expectedTotalForWindow = max(0, b.limit - spentThisCycle)
-                    sourceNote = "Based on remaining \(b.displayName) budget this cycle."
+                    let remBudget = max(0, b.limit - spentThisCycle)
+                    if catTotalPredicted > remBudget + 0.005 {
+                        budgetNote = "May exceed remaining \(b.displayName) budget (\(Money.format(remBudget, currency)))."
+                    } else {
+                        budgetNote = "Within remaining \(b.displayName) budget (\(Money.format(remBudget, currency)))."
+                    }
                 } else {
-                    expectedTotalForWindow = (total90d / spanForRate) * windowDays
-                    sourceNote = "Based on your last \(Int(round(historySpanDays)))-day spending pattern."
+                    budgetNote = "Based on your last \(Int(round(historySpanDays)))-day cadence (every ~\(avgIntervalDays)d)."
                 }
-                guard expectedTotalForWindow > 0.005 else { continue }
-                let perSlot = expectedTotalForWindow / Double(peakDates.count)
 
-                for (idx, d) in peakDates.enumerated() {
+                for (idx, d) in projectedDates.enumerated() {
                     addEvent(FinancialProjectionEvent(
                         id: "essential-\(cat.rawValue)-\(idx)",
                         title: cat.title,
                         date: d,
-                        amount: perSlot,
+                        amount: medianDaily,
                         signedImpact: 0, // Already included inside 90-day Expected Balance curve (no double-counting)
                         kind: .scheduledExpense,
                         accountOrCategory: cat.title,
-                        explanation: "Predicted essential \(cat.title.lowercased()) spending (~\(Money.format(perSlot, currency))). \(sourceNote)",
+                        explanation: "Predicted essential \(cat.title.lowercased()) spend (~\(Money.format(medianDaily, currency)), every ~\(avgIntervalDays)d). \(budgetNote)",
                         isConfirmed: false
                     ), affectsBalance: false)
                 }
@@ -1383,7 +1471,7 @@ enum FinancialProjectionEngine {
             missingData.append("No accounts added yet — starting balance is 0.")
         }
         if period == .oneMonth {
-            assumptions.append("Committed line deducts only unpaid bills, loan installments, remaining savings, and holiday expenses up to \(horizonEnd.formatted(.dateTime.day().month(.abbreviated))).")
+            assumptions.append("Committed deducts unpaid bills, loans, remaining savings, unregistered recurring & holiday buffer up to \(horizonEnd.formatted(.dateTime.day().month(.abbreviated))) (Visa & essentials are handled separately to avoid double-counting).")
         } else if incomeTxs.isEmpty {
             missingData.append("No recent income transactions found — projected income is treated as 0.")
         } else {
@@ -1398,7 +1486,7 @@ enum FinancialProjectionEngine {
             assumptions.append("Account spending pace of \(Money.format(expectedMonthlyDiscretionary, currency))/mo excluding bills & cards.")
         }
         if !f.bills.isEmpty {
-            let unpaidCount = f.bills.filter { !$0.isPaidForCurrentCycle(now: now) }.count
+            let unpaidCount = f.bills.filter { $0.amount > 0 && !$0.isPaidForCurrentCycle(now: now) && (period != .oneMonth || $0.nextDueDate < cycleInterval.end) }.count
             assumptions.append("\(unpaidCount) unpaid bill\(unpaidCount == 1 ? "" : "s") remaining this cycle included.")
         }
         if monthlyLoans > 0 {
@@ -1411,7 +1499,7 @@ enum FinancialProjectionEngine {
             assumptions.append("Remaining monthly savings commitments included.")
         }
         if seasonalTotalInHorizon > 0 {
-            assumptions.append("Seasonal/holiday buffer (+10% = \(Money.format(seasonalPredictedExtra, currency))) included.")
+            assumptions.append("Seasonal/holiday buffers (\(Money.format(seasonalTotalInHorizon, currency)) total, weighted per occasion on variable spending) included.")
         }
 
         let hasSufficientData = !f.accounts.isEmpty && (historySpanDays >= 7 || !f.bills.isEmpty || !f.goals.isEmpty)
@@ -1443,8 +1531,15 @@ enum FinancialProjectionEngine {
 
         let remainingEssentialBudgets = max(0, f.essentialsRemaining)
         let projectedEndAfterBudgets = runningBalance - remainingEssentialBudgets
-        if period == .oneMonth && remainingEssentialBudgets > 0.005 {
-            assumptions.append("Remaining essential category budgets (\(Money.format(remainingEssentialBudgets, currency))) are tracked separately from fixed obligations.")
+        if period == .oneMonth {
+            if totalPredictedEssentialInWindow > 0.005 {
+                let budgetHint = remainingEssentialBudgets > 0.005
+                    ? " (budget left: \(Money.format(remainingEssentialBudgets, currency)))"
+                    : ""
+                assumptions.append("Essential spending pace: ~\(Money.format(totalPredictedEssentialInWindow, currency)) expected over the next \(max(1, horizonDays)) days from your history\(budgetHint); already inside Expected Balance.")
+            } else if remainingEssentialBudgets > 0.005 {
+                assumptions.append("Essential budgets remaining: \(Money.format(remainingEssentialBudgets, currency)) (no recent history yet to predict dates).")
+            }
         }
 
         return FinancialProjectionResult(
@@ -1870,121 +1965,76 @@ enum FinancialProjectionEngine {
 
     // MARK: Helpers
 
-    private static func upcomingIslamicSeasonalEvents(from start: Date, to end: Date, predictedAmount: Double, currency: String) -> [FinancialProjectionEvent] {
+    private static func upcomingIslamicSeasonalEvents(from start: Date, to end: Date, variableMonthlyBase: Double, currency: String) -> [FinancialProjectionEvent] {
         let hijri = Calendar(identifier: .islamicUmmAlQura)
         let startYear = hijri.component(.year, from: start)
         let endYear = hijri.component(.year, from: end)
         var out: [FinancialProjectionEvent] = []
-        let amt = predictedAmount > 0 ? predictedAmount : 0
-        let impact = amt > 0 ? -amt : 0
+        let base = max(0, variableMonthlyBase)
+
+        func makeEvent(id: String, title: String, date: Date, pct: Double, kind: ProjectionEventKind, note: String) -> FinancialProjectionEvent {
+            let amt = base > 0 ? base * pct : 0
+            let impact = amt > 0 ? -amt : 0
+            let pctLabel = Int((pct * 100).rounded())
+            return FinancialProjectionEvent(
+                id: id,
+                title: title,
+                date: date,
+                amount: amt,
+                signedImpact: impact,
+                kind: kind,
+                accountOrCategory: "Seasonal Planning",
+                explanation: amt > 0
+                    ? "\(title) falls in this period — predicted +\(pctLabel)% seasonal expense (\(Money.format(amt, currency))) of variable spending for \(note.lowercased())."
+                    : "\(title) falls within your selected period. Plan ahead for \(note.lowercased()).",
+                isConfirmed: false
+            )
+        }
 
         for year in startYear...endYear {
-            // Ramadan: 1 Ramadan (month 9, day 1)
+            // Major Islamic seasons: 10% of variable spending each
             if let ramadan = hijri.date(from: DateComponents(year: year, month: 9, day: 1)),
                ramadan >= start && ramadan <= end {
-                out.append(FinancialProjectionEvent(
-                    id: "seasonal-ramadan-\(year)",
-                    title: "Ramadan",
-                    date: ramadan,
-                    amount: amt,
-                    signedImpact: impact,
-                    kind: .seasonalRamadan,
-                    accountOrCategory: "Seasonal Planning",
-                    explanation: amt > 0
-                        ? "Ramadan falls in this period — predicted +10% seasonal expense (\(Money.format(amt, currency))) based on your usual monthly spending."
-                        : "Ramadan begins around this date. Plan ahead for seasonal groceries, dining, and family gifting.",
-                    isConfirmed: false
-                ))
+                out.append(makeEvent(id: "seasonal-ramadan-\(year)", title: "Ramadan", date: ramadan, pct: 0.10, kind: .seasonalRamadan, note: "seasonal groceries, dining, and family gifting"))
             }
-            // Eid Al-Fitr: 1 Shawwal (month 10, day 1)
             if let eidFitr = hijri.date(from: DateComponents(year: year, month: 10, day: 1)),
                eidFitr >= start && eidFitr <= end {
-                out.append(FinancialProjectionEvent(
-                    id: "seasonal-eid-fitr-\(year)",
-                    title: "Eid Al-Fitr",
-                    date: eidFitr,
-                    amount: amt,
-                    signedImpact: impact,
-                    kind: .seasonalEid,
-                    accountOrCategory: "Seasonal Planning",
-                    explanation: amt > 0
-                        ? "Eid Al-Fitr falls in this period — predicted +10% holiday expense (\(Money.format(amt, currency))) based on your usual monthly spending."
-                        : "Eid Al-Fitr falls within your selected period. Consider reserving a buffer for gifts and celebrations.",
-                    isConfirmed: false
-                ))
+                out.append(makeEvent(id: "seasonal-eid-fitr-\(year)", title: "Eid Al-Fitr", date: eidFitr, pct: 0.10, kind: .seasonalEid, note: "gifts and Eid celebrations"))
             }
-            // Eid Al-Adha: 10 Dhul Hijjah (month 12, day 10)
             if let eidAdha = hijri.date(from: DateComponents(year: year, month: 12, day: 10)),
                eidAdha >= start && eidAdha <= end {
-                out.append(FinancialProjectionEvent(
-                    id: "seasonal-eid-adha-\(year)",
-                    title: "Eid Al-Adha",
-                    date: eidAdha,
-                    amount: amt,
-                    signedImpact: impact,
-                    kind: .seasonalEid,
-                    accountOrCategory: "Seasonal Planning",
-                    explanation: amt > 0
-                        ? "Eid Al-Adha falls in this period — predicted +10% holiday expense (\(Money.format(amt, currency))) based on your usual monthly spending."
-                        : "Eid Al-Adha falls within your selected period. Plan ahead for travel or holiday spending.",
-                    isConfirmed: false
-                ))
+                out.append(makeEvent(id: "seasonal-eid-adha-\(year)", title: "Eid Al-Adha", date: eidAdha, pct: 0.10, kind: .seasonalEid, note: "travel and holiday spending"))
             }
-            // Additional Islamic / Hijri occasions
-            let extraHijri: [(id: String, title: String, month: Int, day: Int, note: String)] = [
-                ("hijri-new-year", "Islamic New Year", 1, 1, "Hijri New Year falls in this period"),
-                ("ashura", "Ashura", 1, 10, "Ashura falls in this period"),
-                ("mawlid", "Prophet's Birthday", 3, 12, "Mawlid al-Nabi falls in this period")
+            // Symbolic / minor Islamic occasions: 2% of variable spending each
+            let extraHijri: [(id: String, title: String, month: Int, day: Int, pct: Double, note: String)] = [
+                ("hijri-new-year", "Islamic New Year", 1, 1, 0.02, "family gatherings"),
+                ("ashura", "Ashura", 1, 10, 0.02, "community and family spending"),
+                ("mawlid", "Prophet's Birthday", 3, 12, 0.02, "family gatherings")
             ]
             for h in extraHijri {
                 if let d = hijri.date(from: DateComponents(year: year, month: h.month, day: h.day)),
                    d >= start && d <= end {
-                    out.append(FinancialProjectionEvent(
-                        id: "seasonal-\(h.id)-\(year)",
-                        title: h.title,
-                        date: d,
-                        amount: amt,
-                        signedImpact: impact,
-                        kind: .seasonalEid,
-                        accountOrCategory: "Seasonal Planning",
-                        explanation: amt > 0
-                            ? "\(h.note) — predicted +10% seasonal expense (\(Money.format(amt, currency))) based on your usual monthly spending."
-                            : "\(h.note). Plan ahead for family gatherings or seasonal spending.",
-                        isConfirmed: false
-                    ))
+                    out.append(makeEvent(id: "seasonal-\(h.id)-\(year)", title: h.title, date: d, pct: h.pct, kind: .seasonalEid, note: h.note))
                 }
             }
         }
 
-        // Annual Gregorian / Bahrain & family occasions
+        // Annual Gregorian / Bahrain & family occasions (no duplicate 25 Dec Year-End entry alongside 1 Jan New Year).
         let greg = Calendar(identifier: .gregorian)
         let gregStartYear = greg.component(.year, from: start)
         let gregEndYear = greg.component(.year, from: end)
-        let annualOccasions: [(id: String, title: String, month: Int, day: Int, note: String)] = [
-            ("new-year", "New Year's Day", 1, 1, "New Year celebrations & start-of-year expenses"),
-            ("mothers-day", "Mother's Day", 3, 21, "Mother's Day gifts & family gatherings"),
-            ("labour-day", "Labour Day", 5, 1, "Labour Day holiday & outings"),
-            ("back-to-school", "Back to School", 9, 1, "School supplies, uniforms, and tuition prep"),
-            ("bahrain-national-day", "Bahrain National Day", 12, 16, "Bahrain National Day celebrations & outings"),
-            ("year-end-holidays", "Year-End Holidays", 12, 25, "End-of-year gifting, dining, and travel")
+        let annualOccasions: [(id: String, title: String, month: Int, day: Int, pct: Double, note: String)] = [
+            ("new-year", "New Year's Day", 1, 1, 0.05, "New Year celebrations & start-of-year expenses"),
+            ("mothers-day", "Mother's Day", 3, 21, 0.02, "Mother's Day gifts & family gatherings"),
+            ("labour-day", "Labour Day", 5, 1, 0.02, "Labour Day holiday & outings"),
+            ("back-to-school", "Back to School", 9, 1, 0.05, "school supplies, uniforms, and tuition prep"),
+            ("bahrain-national-day", "Bahrain National Day", 12, 16, 0.05, "Bahrain National Day celebrations & outings")
         ]
         for year in gregStartYear...gregEndYear {
             for occ in annualOccasions {
                 if let d = greg.date(from: DateComponents(year: year, month: occ.month, day: occ.day)),
                    d >= start && d <= end {
-                    out.append(FinancialProjectionEvent(
-                        id: "seasonal-\(occ.id)-\(year)",
-                        title: occ.title,
-                        date: d,
-                        amount: amt,
-                        signedImpact: impact,
-                        kind: .seasonalEid,
-                        accountOrCategory: "Seasonal Planning",
-                        explanation: amt > 0
-                            ? "\(occ.title) falls in this period — predicted +10% seasonal expense (\(Money.format(amt, currency))) for \(occ.note.lowercased())."
-                            : "\(occ.title) falls within your selected period. Plan ahead for \(occ.note.lowercased()).",
-                        isConfirmed: false
-                    ))
+                    out.append(makeEvent(id: "seasonal-\(occ.id)-\(year)", title: occ.title, date: d, pct: occ.pct, kind: .seasonalEid, note: occ.note))
                 }
             }
         }

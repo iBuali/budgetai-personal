@@ -1100,20 +1100,29 @@ final class Bill {
         switch frequency {
         case .weekly:
             if let interval = calendar.dateInterval(of: .weekOfYear, for: now) {
-                return interval.contains(lastPaidAt)
+                guard lastPaidAt >= interval.start && lastPaidAt < interval.end else { return false }
+                if nextDueDate >= interval.start && nextDueDate < interval.end { return false }
+                return true
             }
             return now.timeIntervalSince(lastPaidAt) < 7 * 86400
         case .monthly:
             let interval = Cycle.interval(containing: now)
-            return interval.contains(lastPaidAt)
+            guard lastPaidAt >= interval.start && lastPaidAt < interval.end else { return false }
+            // If nextDueDate was explicitly moved back inside the current cycle, treat the bill as unpaid.
+            if nextDueDate >= interval.start && nextDueDate < interval.end { return false }
+            return true
         case .quarterly:
             if let interval = calendar.dateInterval(of: .quarter, for: now) {
-                return interval.contains(lastPaidAt)
+                guard lastPaidAt >= interval.start && lastPaidAt < interval.end else { return false }
+                if nextDueDate >= interval.start && nextDueDate < interval.end { return false }
+                return true
             }
             return now.timeIntervalSince(lastPaidAt) < 90 * 86400
         case .yearly:
             if let interval = calendar.dateInterval(of: .year, for: now) {
-                return interval.contains(lastPaidAt)
+                guard lastPaidAt >= interval.start && lastPaidAt < interval.end else { return false }
+                if nextDueDate >= interval.start && nextDueDate < interval.end { return false }
+                return true
             }
             return now.timeIntervalSince(lastPaidAt) < 365 * 86400
         }

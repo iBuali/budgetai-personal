@@ -203,6 +203,7 @@ struct RootView: View {
             if faceID { authenticate() } else { locked = false }
             Task { @MainActor in
                 await Task.yield()
+                await BankSMSInboxQueue.shared.drain(context: context)
                 SMSImporter.reconcileExistingTransactions(context: context)
                 Ledger.reconcileSavingsGoals(context: context)
                 _ = Ledger.processScheduledLoanInstallments(context: context)
@@ -228,6 +229,7 @@ struct RootView: View {
                 if faceID && locked { authenticate() }
                 Task { @MainActor in
                     await Task.yield()
+                    await BankSMSInboxQueue.shared.drain(context: context)
                     SMSImporter.reconcileExistingTransactions(context: context)
                     _ = Ledger.processScheduledLoanInstallments(context: context)
                     ICloudBackupService.shared.performAutoBackupIfDue(context: context)

@@ -1070,22 +1070,28 @@ enum SMSImporter {
         // Keep unidentified transfers / debit / credit / Visa payments in the Transfers tab
         // unless a user rule, learned history, or AI identifies a specific expense/income category.
         var learnedMerchant = false
+        let isExplicitOutgoingDebit = SMSParser.isExplicitOutgoingDebitSMS(trimmed)
         if !p.matchedUserRule && p.transactionType != .internalTransfer && !isCardPayment,
-           let learned = Categorizer.learnedMatch(for: p.merchant, recipientIBAN: p.recipientSuffix, in: context, isIncome: p.isIncome) {
+           let learned = Categorizer.learnedMatch(for: p.merchant, recipientIBAN: p.recipientSuffix, in: context, isIncome: p.isIncome),
+           !(isExplicitOutgoingDebit && (learned.category == .transferIn || learned.category.isIncomeCategory)) {
             p.category = learned.category
             if learned.subcategory != nil { p.subcategory = learned.subcategory }
             if learned.category == .transferIn {
                 p.transactionType = .transferIn
                 p.isIncome = true
+                p.classificationReason = "Matched learned incoming transfer category"
             } else if learned.category == .transfers || learned.category.isTransferCategory {
                 p.transactionType = .transferOut
                 p.isIncome = false
+                p.classificationReason = "Matched learned outgoing transfer category"
             } else if learned.category.isIncomeCategory {
                 p.transactionType = .income
                 p.isIncome = true
+                p.classificationReason = "Matched learned income category"
             } else {
                 p.transactionType = .expense
                 p.isIncome = false
+                p.classificationReason = "Matched learned expense category"
             }
             learnedMerchant = true
         }
@@ -1485,14 +1491,23 @@ enum SMSImporter {
         let incomingIsIncome = parsed.transactionType.isIncomeDirection
 
         for existing in candidates where existing.source.isBankAlert {
-            let existingRef = existing.smsReference?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !existingRef.isEmpty,
-                  existingRef.caseInsensitiveCompare(incomingRef) == .orderedSame else { continue }
+            let existingRefs = TransactionEnrichmentEngine.allReferences(on: existing)
+            guard existingRefs.contains(where: { $0.caseInsensitiveCompare(incomingRef) == .orderedSame }) else { continue }
 
-            // Must have the same transaction direction (e.g., both outgoing debits/transfers from the same account)
-            guard existing.isIncome == incomingIsIncome,
-                  existing.smsTransactionType != .internalTransfer,
-                  existing.category != .internalTransfer else { continue }
+            let isFeeDebitPair = SMSParser.isOutgoingFeeOrDebitPair(raw1: existing.rawText ?? "", raw2: rawSMS)
+            let isSameAccountSelfInternal = (existing.smsTransactionType == .internalTransfer || existing.category == .internalTransfer)
+                && (existing.toAccountID == nil || existing.toAccountID == existing.accountID)
+
+            // Must have the same transaction direction (unless pairing an outgoing fee/debit alert with its Fawri+ completion)
+            guard isFeeDebitPair || (
+                existing.isIncome == incomingIsIncome
+                && existing.smsTransactionType != .internalTransfer
+                && existing.category != .internalTransfer
+            ) else { continue }
+            if (existing.smsTransactionType == .internalTransfer || existing.category == .internalTransfer)
+                && !isSameAccountSelfInternal && !isFeeDebitPair {
+                continue
+            }
 
             // Check same date & time
             let timeDiff = abs(existing.date.timeIntervalSince(incomingDate))
@@ -1594,6 +1609,26 @@ enum SMSImporter {
                 }
 
                 tx.rawText = combinedRawSMS
+                if isFeeDebitPair {
+                    tx.isIncome = false
+                    if tx.toAccountID == nil || tx.toAccountID == tx.accountID {
+                        tx.toAccountID = nil
+                    }
+                    if tx.smsTransactionType == .transferIn || tx.smsTransactionType == .internalTransfer || tx.smsTransactionType == .unknown || tx.smsTransactionType == nil {
+                        tx.smsTransactionType = .transferOut
+                    }
+                    if tx.category == .transferIn || tx.category == .internalTransfer || tx.category == .other {
+                        tx.category = .transfers
+                    }
+                }
+                if TransactionEnrichmentEngine.benefitPayCoreID(of: incomingRef) == nil,
+                   let curRef = tx.smsReference,
+                   TransactionEnrichmentEngine.benefitPayCoreID(of: curRef) != nil {
+                    TransactionEnrichmentEngine.appendNotificationReference(curRef, onto: tx)
+                    tx.smsReference = incomingRef
+                } else if tx.smsReference?.isEmpty ?? true {
+                    tx.smsReference = incomingRef
+                }
                 tx.isPossibleDuplicate = false
                 tx.smsConfidence = .high
                 tx.smsClassificationReason = "Merged SMS with same reference (\(incomingRef)), date & time, and account using highest amount and lowest balance"
@@ -1749,6 +1784,9 @@ enum SMSImporter {
             )
         }
 
+        guard !SMSParser.isOutgoingFeeOrDebitPair(raw1: legA.rawText, raw2: legB.rawText) else {
+            return nil
+        }
         let leg1 = makeParsedLeg(legA)
         let leg2 = makeParsedLeg(legB)
 
@@ -2454,6 +2492,27 @@ enum SMSImporter {
         let smsTxs = allTxs.filter { $0.source.isBankAlert }
         let cal = Calendar.current
 
+        // 1a. Repair any corrupted self-transfers (where fromAccount == toAccount)
+        for tx in allTxs where tx.category == .internalTransfer || tx.smsTransactionType == .internalTransfer {
+            if let accID = tx.accountID, tx.toAccountID == accID {
+                let raw = tx.rawText ?? ""
+                let isOutgoing = SMSParser.isExplicitOutgoingDebitSMS(raw)
+                Ledger.edit(tx, context: context) { target in
+                    target.toAccountID = nil
+                    if isOutgoing {
+                        target.isIncome = false
+                        target.smsTransactionType = .transferOut
+                        target.category = .transfers
+                        target.smsClassificationReason = "Repaired invalid self-transfer to outgoing withdrawal"
+                    } else if target.category == .internalTransfer {
+                        target.category = target.isIncome ? .transferIn : .transfers
+                        target.smsTransactionType = target.isIncome ? .transferIn : .transferOut
+                    }
+                }
+                modified = true
+            }
+        }
+
         // 1b. Merge existing cross-bank / inter-account transfer SMS pairs that share the same reference, same amount, and same date & time
         var crossBankBuckets: [String: [MoneyTransaction]] = [:]
         var crossBankKeys: [String] = []
@@ -2571,17 +2630,22 @@ enum SMSImporter {
         }
 
         // 2. Merge existing SMS transactions that share the same reference, same date & time, and same direction/account
+        //    (including BenefitPay-shadowed references and outgoing Fawri+ fee/debit pairs).
         var sameRefBuckets: [String: [MoneyTransaction]] = [:]
         var sameRefKeys: [String] = []
         for tx in smsTxs {
-            guard !deletedCrossBankIDs.contains(tx.id),
-                  tx.smsTransactionType != .internalTransfer,
-                  tx.category != .internalTransfer,
-                  let ref = Ledger.effectiveReference(for: tx),
-                  !ref.isEmpty else { continue }
-            let key = ref.uppercased()
-            if sameRefBuckets[key] == nil { sameRefKeys.append(key) }
-            sameRefBuckets[key, default: []].append(tx)
+            guard !deletedCrossBankIDs.contains(tx.id) else { continue }
+            let isNonSelfInternal = (tx.smsTransactionType == .internalTransfer || tx.category == .internalTransfer)
+                && tx.toAccountID != nil && tx.toAccountID != tx.accountID
+            guard !isNonSelfInternal else { continue }
+            let refs = TransactionEnrichmentEngine.allReferences(on: tx)
+            for ref in refs where !ref.isEmpty {
+                let key = ref.uppercased()
+                if sameRefBuckets[key] == nil { sameRefKeys.append(key) }
+                if sameRefBuckets[key]?.contains(where: { $0.id == tx.id }) != true {
+                    sameRefBuckets[key, default: []].append(tx)
+                }
+            }
         }
 
         var deletedIDs: Set<UUID> = []
@@ -2590,17 +2654,24 @@ enum SMSImporter {
             for i in 0..<bucket.count {
                 let primary = bucket[i]
                 guard !deletedIDs.contains(primary.id) else { continue }
-                guard let ref1 = Ledger.effectiveReference(for: primary), !ref1.isEmpty else { continue }
-                guard primary.smsTransactionType != .internalTransfer && primary.category != .internalTransfer else { continue }
+                let ref1 = key
 
                 for j in (i + 1)..<bucket.count {
                     let secondary = bucket[j]
-                    guard !deletedIDs.contains(secondary.id) else { continue }
-                    guard let ref2 = Ledger.effectiveReference(for: secondary), !ref2.isEmpty,
-                          ref1.caseInsensitiveCompare(ref2) == .orderedSame else { continue }
-                    guard primary.isIncome == secondary.isIncome,
-                          secondary.smsTransactionType != .internalTransfer,
-                          secondary.category != .internalTransfer else { continue }
+                    guard !deletedIDs.contains(secondary.id), primary.id != secondary.id else { continue }
+                    let isFeeDebitPair = SMSParser.isOutgoingFeeOrDebitPair(raw1: primary.rawText ?? "", raw2: secondary.rawText ?? "")
+                    let pNonSelfInternal = (primary.smsTransactionType == .internalTransfer || primary.category == .internalTransfer)
+                        && primary.toAccountID != nil && primary.toAccountID != primary.accountID
+                    let sNonSelfInternal = (secondary.smsTransactionType == .internalTransfer || secondary.category == .internalTransfer)
+                        && secondary.toAccountID != nil && secondary.toAccountID != secondary.accountID
+                    guard !pNonSelfInternal && !sNonSelfInternal else { continue }
+                    guard isFeeDebitPair || (
+                        primary.isIncome == secondary.isIncome
+                        && primary.smsTransactionType != .internalTransfer
+                        && secondary.smsTransactionType != .internalTransfer
+                        && primary.category != .internalTransfer
+                        && secondary.category != .internalTransfer
+                    ) else { continue }
 
                     let timeDiff = abs(primary.date.timeIntervalSince(secondary.date))
                     let t1 = cachedTime(for: primary)
@@ -2659,6 +2730,14 @@ enum SMSImporter {
                     }()
 
                     deletedIDs.insert(secondary.id)
+                    let secondaryPhone = secondary.counterpartyPhone
+                    let secondarySenderName = secondary.counterpartySenderName
+                    let secondaryRecipientName = secondary.counterpartyRecipientName
+                    let secondarySenderIBAN = secondary.senderAccountOrIBAN
+                    let secondaryRecipientIBAN = secondary.recipientAccountOrIBAN
+                    let secondaryRecipientBank = secondary.recipientBankName
+                    let secondaryNotifRef = secondary.notificationReference
+                    let secondarySMSRef = secondary.smsReference
                     Ledger.delete(secondary, context: context)
 
                     Ledger.edit(primary, context: context) { tx in
@@ -2669,6 +2748,37 @@ enum SMSImporter {
                         if let mergedSender { tx.smsSender = mergedSender }
                         if let mergedSuffix { tx.smsAccountSuffix = mergedSuffix }
                         if let mergedRecip { tx.smsRecipientSuffix = mergedRecip }
+                        if (tx.counterpartyPhone?.isEmpty ?? true), let p = secondaryPhone { tx.counterpartyPhone = p }
+                        if (tx.counterpartySenderName?.isEmpty ?? true), let p = secondarySenderName { tx.counterpartySenderName = p }
+                        if (tx.counterpartyRecipientName?.isEmpty ?? true), let p = secondaryRecipientName { tx.counterpartyRecipientName = p }
+                        if (tx.senderAccountOrIBAN?.isEmpty ?? true), let p = secondarySenderIBAN { tx.senderAccountOrIBAN = p }
+                        if (tx.recipientAccountOrIBAN?.isEmpty ?? true), let p = secondaryRecipientIBAN { tx.recipientAccountOrIBAN = p }
+                        if (tx.recipientBankName?.isEmpty ?? true), let p = secondaryRecipientBank { tx.recipientBankName = p }
+                        if let nRef = secondaryNotifRef, !nRef.isEmpty {
+                            TransactionEnrichmentEngine.appendNotificationReference(nRef, onto: tx)
+                        }
+                        if isFeeDebitPair {
+                            tx.isIncome = false
+                            if tx.toAccountID == nil || tx.toAccountID == tx.accountID {
+                                tx.toAccountID = nil
+                            }
+                            if tx.smsTransactionType == .transferIn || tx.smsTransactionType == .internalTransfer || tx.smsTransactionType == .unknown || tx.smsTransactionType == nil {
+                                tx.smsTransactionType = .transferOut
+                            }
+                            if tx.category == .transferIn || tx.category == .internalTransfer || tx.category == .other {
+                                tx.category = .transfers
+                            }
+                        }
+                        // Prefer real bank EFTS reference in smsReference while preserving any BenefitPay ID in notificationReference
+                        if TransactionEnrichmentEngine.benefitPayCoreID(of: ref1) == nil {
+                            if let curRef = tx.smsReference, TransactionEnrichmentEngine.benefitPayCoreID(of: curRef) != nil {
+                                TransactionEnrichmentEngine.appendNotificationReference(curRef, onto: tx)
+                                tx.smsReference = ref1
+                            } else if let sRef = secondarySMSRef, TransactionEnrichmentEngine.benefitPayCoreID(of: sRef) != nil {
+                                TransactionEnrichmentEngine.appendNotificationReference(sRef, onto: tx)
+                                tx.smsReference = ref1
+                            }
+                        }
                         if isGenericSMSMerchant(tx.merchant) && !isGenericSMSMerchant(secondary.merchant) {
                             tx.merchant = secondary.merchant
                         } else if isGenericSMSMerchant(tx.merchant), let recip = mergedRecip {

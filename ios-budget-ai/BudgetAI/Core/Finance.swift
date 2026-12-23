@@ -283,11 +283,57 @@ struct Finance {
         }
     }
 
+    /// Today's discretionary spending only (excludes bills, savings goal contributions,
+    /// loan/liability payments, and spending covered within essential budgets).
+    /// Any amount spent today that *exceeds* an essential budget's remaining limit is included.
     var spentToday: Double {
-        spendingTransactions.reduce(0.0) { total, tx in
-            guard cal.isDate(tx.date, inSameDayAs: now) else { return total }
-            return total + sharedExpenseOverlay.effectiveSpendingAmount(for: tx)
+        let essentialBudgets = budgets.filter { $0.categories.contains(where: \.isEssential) }
+        let liabilityAccountIDs = Set(accounts.filter { $0.kind.isLiability }.map(\.id))
+
+        var budgetIDByCategory: [String: UUID] = [:]
+        for b in essentialBudgets {
+            for cat in b.categories where budgetIDByCategory[cat.rawValue] == nil {
+                budgetIDByCategory[cat.rawValue] = b.id
+            }
         }
+
+        var discretionaryToday: Double = 0
+        var todayByEssentialBudget: [UUID: Double] = [:]
+        var todayAllByCategory: [String: Double] = [:]
+
+        for tx in spendingTransactions where cal.isDate(tx.date, inSameDayAs: now) {
+            let amt = sharedExpenseOverlay.effectiveSpendingAmount(for: tx)
+            guard amt > 0 else { continue }
+            let catKey = sharedExpenseOverlay.effectiveCategoryRaw(for: tx)
+            todayAllByCategory[catKey, default: 0] += amt
+
+            // Exclude committed/reserved categories already subtracted from Safe to Spend
+            if tx.billID != nil || tx.source == .bill { continue }
+            if tx.goalID != nil { continue }
+            if let toID = tx.toAccountID, liabilityAccountIDs.contains(toID) { continue }
+            if tx.category == .visaTransfer || tx.category == .internalTransfer { continue }
+
+            if let budgetID = budgetIDByCategory[catKey] {
+                todayByEssentialBudget[budgetID, default: 0] += amt
+            } else {
+                discretionaryToday += amt
+            }
+        }
+
+        if !essentialBudgets.isEmpty {
+            let cycleTotals = spendingTotalsByCategory(in: thisMonth)
+            for b in essentialBudgets {
+                let todaySpendableInBudget = todayByEssentialBudget[b.id] ?? 0
+                guard todaySpendableInBudget > 0 else { continue }
+                let cycleSpent = b.categories.reduce(0) { $0 + (cycleTotals[$1.rawValue] ?? 0) }
+                let todayAllInBudget = b.categories.reduce(0) { $0 + (todayAllByCategory[$1.rawValue] ?? 0) }
+                let spentBeforeToday = max(0, cycleSpent - todayAllInBudget)
+                let remainingBeforeToday = max(0, b.limit - spentBeforeToday)
+                discretionaryToday += max(0, todaySpendableInBudget - remainingBeforeToday)
+            }
+        }
+
+        return discretionaryToday
     }
 
     var safeToSpend: SafeToSpend {

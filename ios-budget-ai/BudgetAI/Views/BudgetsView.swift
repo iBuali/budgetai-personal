@@ -52,9 +52,9 @@ struct BudgetsView: View {
         for tx in transactions where !tx.isPending {
             guard let gid = tx.goalID, tx.amount > 0 else { continue }
             allTimeTotals[gid, default: 0] += tx.amount
-            txsByGoal[gid, default: []].append(tx)
-            if interval.contains(tx.date) {
+            if tx.date >= interval.start && tx.date < interval.end {
                 cycleTotals[gid, default: 0] += tx.amount
+                txsByGoal[gid, default: []].append(tx)
             }
         }
         cachedGoalCycleTotals = cycleTotals
@@ -486,7 +486,7 @@ struct BudgetsView: View {
                     if isExpanded {
                         VStack(alignment: .leading, spacing: 10) {
                             if goalTxs.isEmpty {
-                                Text("No transactions linked to this goal yet.")
+                                Text("No transactions for this goal in this period.")
                                     .font(.caption)
                                     .foregroundStyle(Theme.secondaryInk)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -996,7 +996,7 @@ struct SafeToSpendView: View {
                 row("Essential spending", "Left in essential budgets", s.essentials, symbol: "cart.fill", color: Color(hex: 0x22A565), sign: -1)
                 row("Savings commitments", "Still to set aside this month", s.savings, symbol: "banknote.fill", color: Color(hex: 0x8B5CF6), sign: -1)
                 row("Loans & liabilities", "Monthly loan payments & card balances", s.liabilities, symbol: "creditcard.trianglebadge.exclamationmark", color: Theme.negative, sign: -1)
-                row("Spent today", "Deducted from today limit", s.spentToday, symbol: "flame.fill", color: Theme.warning, sign: -1)
+                row("Spent today", "Discretionary only · bills, essentials & goals excluded", s.spentToday, symbol: "flame.fill", color: Theme.warning, sign: -1)
                 LabeledContent {
                     Text(Money.format(s.remainingToday, currency))
                         .font(.headline.monospacedDigit())
