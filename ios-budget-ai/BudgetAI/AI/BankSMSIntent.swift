@@ -195,6 +195,8 @@ final class BankSMSInboxQueue {
             || lower.contains("no transaction found")
             || lower.contains("empty")
             || lower.contains("statement")
+            || lower.contains("promotional")
+            || lower.contains("advertisement")
             || lower.contains("otp")
     }
 

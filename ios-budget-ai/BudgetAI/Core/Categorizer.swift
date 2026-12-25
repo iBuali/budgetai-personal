@@ -523,6 +523,7 @@ enum SMSAlertClassification: String, CaseIterable, Codable, Sendable {
     case creditCardStatement = "CREDIT_CARD_STATEMENT"
     case informational = "INFORMATIONAL"
     case foreignCurrency = "FOREIGN_CURRENCY"
+    case promotional = "PROMOTIONAL"
 }
 
 // MARK: - Deterministic SMS Parser
@@ -595,11 +596,86 @@ enum SMSParser {
             return .informational
         }
 
+        if isPromotionalOrAdSMS(raw) {
+            return .promotional
+        }
+
         if foreignTransactionReason(raw, primaryCurrency: primaryCurrency) != nil {
             return .foreignCurrency
         }
 
         return nil
+    }
+
+    /// Detects telecom, retail, and bank advertisement/offer SMS (Arabic & English)
+    /// while preserving all genuine executed financial transactions.
+    static func isPromotionalOrAdSMS(_ raw: String) -> Bool {
+        let text = normalizeText(raw).replacingOccurrences(of: "\n", with: " ").lowercased()
+        guard !text.isEmpty else { return false }
+
+        // Never drop real executed bank transactions.
+        let realTransactionSignals = [
+            "has been debited", "has been credited", "was debited", "was credited",
+            "was used at", "was used for", "pos purchase", "online purchase",
+            "atm withdrawal", "cash withdrawal", "salary has been credited",
+            "fawri+ payment", "fawri+ transfer", "transfer of bhd",
+            "avail. bal", "avail bal", "available balance",
+            "تم خصم", "تم إيداع", "تم ايداع", "تم السحب", "تم تحويل", "عملية شراء", "الرصيد المتاح"
+        ]
+        if realTransactionSignals.contains(where: { text.contains($0) }) {
+            return false
+        }
+        if text.range(of: #"\bbalance\s+(?:bhd|bd|usd|eur|gbp|sar|aed|kwd|qar|omr)\s*[0-9]"#, options: .regularExpression) != nil {
+            return false
+        }
+        if text.range(of: #"\bref(?:erence)?\s*[:#.]?\s*[a-z]{3,5}[0-9]{6,}"#, options: .regularExpression) != nil {
+            return false
+        }
+
+        // 1. Strong standalone unsubscribe / SMS opt-out footer (exclusive to marketing/ads).
+        let unsubscribeSignals = [
+            "block sender id", "to unsubscribe", "reply stop", "send stop to",
+            "opt out", "opt-out", "stop receiving sms", "unsubscribe by",
+            "لحظر استلام رسائل", "لإلغاء الاشتراك", "لالغاء الاشتراك", "لإيقاف الرسائل", "لايقاف الرسائل",
+            "ارسل block", "أرسل 'block", "ارسل 'block"
+        ]
+        if unsubscribeSignals.contains(where: { text.contains($0) }) {
+            return true
+        }
+
+        // 2. Terms & Conditions footer + any promo cue or link.
+        let hasTerms = text.contains("terms and conditions apply")
+            || text.contains("t&c apply")
+            || text.contains("t&cs apply")
+            || text.contains("تطبق الشروط والأحكام")
+            || text.contains("تطبق الشروط والاحكام")
+            || text.contains("الشروط والأحكام تطبق")
+        let hasURL = text.contains("http://") || text.contains("https://") || text.contains("www.")
+
+        let promoPhrases = [
+            "enjoy unlimited", "special offer", "exclusive offer", "limited time",
+            "subscribe now", "activate now", "get up to", "shop now", "order now",
+            "win up to", "upgrade your plan", "add-on", "social media add-on",
+            "download our app", "pre-approved", "apply now", "per month",
+            "استمتع ب", "استمتع بتصفح", "عرض حصري", "عرض خاص", "عروضنا",
+            "خصم يصل", "تخفيضات", "بلا حدود", "فعّل الإضافة", "فعل الإضافة",
+            "حصرياً عبر تطبيق", "حصريا عبر تطبيق", "اشترك الآن", "اشترك الان",
+            "إضافة وسائل التواصل", "اضافة وسائل التواصل", "باقة جديدة",
+            "لفترة محدودة", "سارع", "فرصتك"
+        ]
+        let promoHitCount = promoPhrases.reduce(0) { $0 + (text.contains($1) ? 1 : 0) }
+        let hasMonthlyPriceOffer = text.range(of: #"(?:مقابل|فقط|only)\s*[0-9]+(?:\.[0-9]+)?\s*(?:د\.?ب|bhd|bd)\s*(?:/|per\s+)?(?:شهر|month|mo)"#, options: .regularExpression) != nil
+
+        if hasTerms && (promoHitCount >= 1 || hasURL || hasMonthlyPriceOffer) {
+            return true
+        }
+        if promoHitCount >= 2 {
+            return true
+        }
+        if (promoHitCount >= 1 || hasMonthlyPriceOffer) && hasURL {
+            return true
+        }
+        return false
     }
 
     /// Returns true for informational credit card statement notifications (e.g. statement issued,
@@ -676,6 +752,8 @@ enum SMSParser {
         case .foreignCurrency:
             return foreignTransactionReason(raw, primaryCurrency: primaryCurrency)
                 ?? "Skipped: Foreign currency transaction."
+        case .promotional:
+            return "Skipped [\(SMSAlertClassification.promotional.rawValue)]: Advertisement / promotional offer SMS (ignored automatically)."
         }
     }
 

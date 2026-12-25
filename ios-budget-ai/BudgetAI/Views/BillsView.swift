@@ -8,10 +8,37 @@ struct BillsView: View {
     @AppStorage(Keys.currency) private var currency = "BHD"
     @State private var editing: Bill?
     @State private var showNew = false
+    @State private var showAllCycles = false
+    @State private var expandedCategories: Set<String> = []
 
-    private var unpaidRegular: [Bill] { bills.filter { !$0.isSubscription && !$0.isPaidForCurrentCycle() } }
-    private var unpaidSubscriptions: [Bill] { bills.filter { $0.isSubscription && !$0.isPaidForCurrentCycle() } }
+    private var currentCycleEnd: Date { Cycle.interval(containing: .now).end }
+
+    private func isVisibleInSelectedScope(_ bill: Bill) -> Bool {
+        showAllCycles || bill.nextDueDate < currentCycleEnd
+    }
+
+    private var unpaidRegular: [Bill] {
+        bills.filter { !$0.isSubscription && !$0.isPaidForCurrentCycle() && isVisibleInSelectedScope($0) }
+    }
+    private var unpaidSubscriptions: [Bill] {
+        bills.filter { $0.isSubscription && !$0.isPaidForCurrentCycle() && isVisibleInSelectedScope($0) }
+    }
+    private var futureHiddenCount: Int {
+        bills.filter { !$0.isPaidForCurrentCycle() && $0.nextDueDate >= currentCycleEnd }.count
+    }
     private var paidThisMonth: [Bill] { bills.filter { $0.isPaidForCurrentCycle() } }
+
+    private func groupedBills(_ items: [Bill], scope: String) -> [(id: String, category: SpendCategory, bills: [Bill])] {
+        var order: [SpendCategory] = []
+        var buckets: [SpendCategory: [Bill]] = [:]
+        for b in items {
+            if buckets[b.category] == nil { order.append(b.category) }
+            buckets[b.category, default: []].append(b)
+        }
+        return order.map { cat in
+            (id: "\(scope)-\(cat.rawValue)", category: cat, bills: (buckets[cat] ?? []).sorted { $0.nextDueDate < $1.nextDueDate })
+        }
+    }
 
     var body: some View {
         List {
@@ -26,11 +53,56 @@ struct BillsView: View {
                 Text("Swipe right on a bill to mark it paid. When paid via SMS or manually, it remains marked as paid for this month.")
             }
 
+            if !bills.isEmpty {
+                Section {
+                    Picker("Period", selection: $showAllCycles) {
+                        Text("This Cycle").tag(false)
+                        Text(futureHiddenCount > 0 ? "Show All (+\(futureHiddenCount))" : "Show All").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                }
+            }
+
             if !unpaidRegular.isEmpty {
-                Section("Due Bills") { ForEach(unpaidRegular, content: row) }
+                Section("Due Bills") {
+                    ForEach(groupedBills(unpaidRegular, scope: "regular"), id: \.id) { group in
+                        categoryGroupRow(group)
+                    }
+                }
             }
             if !unpaidSubscriptions.isEmpty {
-                Section("Due Subscriptions") { ForEach(unpaidSubscriptions, content: row) }
+                Section("Due Subscriptions") {
+                    ForEach(groupedBills(unpaidSubscriptions, scope: "subs"), id: \.id) { group in
+                        categoryGroupRow(group)
+                    }
+                }
+            }
+            if unpaidRegular.isEmpty && unpaidSubscriptions.isEmpty && !showAllCycles && futureHiddenCount > 0 {
+                Section {
+                    Button {
+                        withAnimation(.snappy) { showAllCycles = true }
+                    } label: {
+                        HStack(spacing: 12) {
+                            IconBadge(symbol: "calendar.badge.clock", color: Theme.cobalt, size: 32)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("No unpaid bills in this cycle")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(Theme.ink)
+                                Text("Tap to show \(futureHiddenCount) upcoming bill\(futureHiddenCount == 1 ? "" : "s") in later months.")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.secondaryInk)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             if !paidThisMonth.isEmpty {
                 Section {
@@ -106,6 +178,68 @@ struct BillsView: View {
             Text("per month").font(.caption2).foregroundStyle(Theme.secondaryInk)
         }
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func categoryGroupRow(_ group: (id: String, category: SpendCategory, bills: [Bill])) -> some View {
+        if group.bills.count == 1, let single = group.bills.first {
+            row(single)
+        } else {
+            let isExpanded = expandedCategories.contains(group.id)
+            let total = group.bills.reduce(0.0) { $0 + $1.amount }
+            let earliest = group.bills.min(by: { $0.nextDueDate < $1.nextDueDate })
+            let hasOverdue = earliest.map { $0.nextDueDate < Calendar.current.startOfDay(for: .now) } ?? false
+
+            Button {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.80)) {
+                    if isExpanded {
+                        expandedCategories.remove(group.id)
+                    } else {
+                        expandedCategories.insert(group.id)
+                    }
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    CategoryIcon(category: group.category, size: 32)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(group.category.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
+                            Text("\(group.bills.count)")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(Theme.secondaryInk)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Theme.track, in: Capsule())
+                        }
+                        if let earliest {
+                            Text("\(group.bills.count) payments · next \(earliest.nextDueDate.formatted(.dateTime.month(.abbreviated).day()))")
+                                .font(.caption)
+                                .foregroundStyle(hasOverdue ? Theme.negative : Theme.secondaryInk)
+                        }
+                    }
+                    Spacer()
+                    Text(Money.format(total, currency))
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Theme.ink)
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isExpanded ? Theme.cobalt : Color(uiColor: .tertiaryLabel))
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                ForEach(group.bills) { bill in
+                    row(bill)
+                        .padding(.leading, 18)
+                }
+            }
+        }
     }
 
     private func row(_ bill: Bill) -> some View {

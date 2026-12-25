@@ -302,124 +302,332 @@ struct RingView: View {
     }
 }
 
-/// Interactive Apple Fitness-style daily spending ring using FALAK's colors.
-/// Shifts from FALAK cobalt -> partially red as the ring approaches full -> full red once closed/exceeded.
-/// Includes a smooth sweep animation and a subtle ambient breathing glow around the active arc.
+/// Interactive Apple Fitness-style daily spending ring using FALAK's signature palette.
+/// - Zero 12 o'clock gradient seams (uses explicit start/end caps matched to exact gradient endpoints).
+/// - Smoothly animates on appear and every time spending increases, including wrapping cleanly into
+///   2nd+ laps with the iconic Apple Fitness overlapping tip & directional drop shadow.
+/// - Uses vibrant FALAK violet/indigo (safe) -> magenta/amber/coral (warning) -> crimson/rose (over/multi-lap)
+///   on both Light and Dark modes (never black).
 struct DailySpendRingView: View {
     let progress: Double
     let isShort: Bool
     var lineWidth: CGFloat = 12
+
     @State private var animatedProgress: Double = 0
-    @State private var glowPulse: Bool = false
+    @State private var lapPulse: CGFloat = 1.0
+    @State private var hasAppeared = false
 
-    private var ringColor: Color {
-        if isShort || progress >= 1.0 { return Theme.negative }
-        if progress >= 0.72 { return Theme.warning }
-        return Theme.cobalt
-    }
-
-    private var ringGradient: AngularGradient {
-        if isShort || progress >= 1.0 {
-            return AngularGradient(
-                gradient: Gradient(colors: [
-                    Color(hex: 0xFF6B6B),
-                    Theme.negative,
-                    Color(hex: 0xC81E1E),
-                    Theme.negative
-                ]),
-                center: .center
-            )
-        }
-        if progress >= 0.55 {
-            // Smooth transition from FALAK cobalt through amber into red near the leading edge.
-            // Keep location 1.0 cobalt when progress < 0.96 so the rounded 12 o'clock start cap never bleeds red.
-            let redEnd = min(0.95, progress)
-            var stops: [Gradient.Stop] = [
-                .init(color: Theme.cobalt, location: 0.0),
-                .init(color: Color(hex: 0x7C5CFF), location: max(0.08, progress * 0.42)),
-                .init(color: Theme.warning, location: max(0.22, progress * 0.72)),
-                .init(color: Theme.negative, location: redEnd)
-            ]
-            if progress < 0.96 {
-                stops.append(.init(color: Theme.negative, location: min(0.965, progress + 0.01)))
-                stops.append(.init(color: Theme.cobalt, location: 0.985))
-                stops.append(.init(color: Theme.cobalt, location: 1.0))
-            } else {
-                stops.append(.init(color: Theme.negative, location: 1.0))
-            }
-            return AngularGradient(gradient: Gradient(stops: stops), center: .center)
-        }
-        return AngularGradient(
-            gradient: Gradient(stops: [
-                .init(color: Theme.cobalt, location: 0.0),
-                .init(color: Color(hex: 0x6D5BFF), location: 0.55),
-                .init(color: Color(hex: 0x8B7CFF), location: 1.0)
-            ]),
-            center: .center
-        )
-    }
-
-    private var trackColor: Color {
-        if isShort || progress >= 1.0 { return Theme.negative.opacity(0.16) }
-        if progress >= 0.55 { return Theme.warning.opacity(0.14) }
-        return Theme.cobaltSoft
+    // Always cap visual laps at 3.0 so extreme overspends still animate cleanly without spinning endlessly.
+    private var clampedTarget: Double {
+        guard progress.isFinite else { return 0 }
+        return min(max(progress, 0), 3.0)
     }
 
     var body: some View {
-        let target = min(max(progress, 0), 1)
-        let shown = min(max(animatedProgress, 0), 1)
-
-        ZStack {
-            // Subtle ambient breathing glow behind the active arc
-            if shown > 0.01 {
-                Circle()
-                    .trim(from: 0, to: shown)
-                    .stroke(
-                        ringGradient,
-                        style: StrokeStyle(lineWidth: lineWidth + (glowPulse ? 5 : 2), lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(-90))
-                    .blur(radius: glowPulse ? 8 : 5)
-                    .opacity(glowPulse ? (target >= 0.85 || isShort ? 0.50 : 0.34) : 0.16)
-            }
-
-            // Track ring
-            Circle()
-                .stroke(trackColor, lineWidth: lineWidth)
-
-            // Main crisp rounded arc (no detached overlapping dot at the tip)
-            if shown > 0.004 {
-                Circle()
-                    .trim(from: 0, to: shown)
-                    .stroke(
-                        ringGradient,
-                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(-90))
-                    .shadow(color: ringColor.opacity(0.28), radius: 4, y: 1)
-
-                // Soft subtle highlight sheen sweeping along the ring edge
-                Circle()
-                    .trim(from: max(0, shown - 0.12), to: shown)
-                    .stroke(
-                        Color.white.opacity(glowPulse ? 0.30 : 0.08),
-                        style: StrokeStyle(lineWidth: max(2, lineWidth * 0.28), lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(-90))
-            }
-        }
-        .scaleEffect(glowPulse && (isShort || target >= 0.99) ? 1.02 : 1.0)
+        AppleFitnessRingRenderer(
+            progress: animatedProgress,
+            isShort: isShort,
+            lineWidth: lineWidth
+        )
+        .scaleEffect(lapPulse)
         .onAppear {
-            withAnimation(.spring(response: 0.78, dampingFraction: 0.78)) {
-                animatedProgress = target
-            }
-            withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
-                glowPulse = true
+            let target = clampedTarget
+            if !hasAppeared {
+                hasAppeared = true
+                animatedProgress = 0
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 70_000_000)
+                    withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 1.05)) {
+                        animatedProgress = target
+                    }
+                    if target >= 1.0 {
+                        try? await Task.sleep(nanoseconds: 680_000_000)
+                        triggerLapPulse()
+                    }
+                }
+            } else {
+                withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.75)) {
+                    animatedProgress = target
+                }
             }
         }
-        .onChange(of: target) { _, newVal in
-            withAnimation(.spring(response: 0.60, dampingFraction: 0.76)) {
+        .onChange(of: clampedTarget) { oldVal, newVal in
+            let crossedLap = (oldVal < 1.0 && newVal >= 1.0) || (oldVal < 2.0 && newVal >= 2.0)
+            withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: newVal > oldVal ? 0.85 : 0.65)) {
                 animatedProgress = newVal
+            }
+            if crossedLap {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    triggerLapPulse()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func triggerLapPulse() {
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.55)) {
+            lapPulse = 1.055
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.68)) {
+                lapPulse = 1.0
+            }
+        }
+    }
+}
+
+private struct AppleFitnessRingRenderer: View, Animatable {
+    var progress: Double
+    let isShort: Bool
+    let lineWidth: CGFloat
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    // Vibrant FALAK palette (works cleanly on BOTH Light and Dark mode)
+    private static let falakViolet    = Color(hex: 0x6D28D9) // deep rich violet
+    private static let falakPurple    = Color(hex: 0x8B5CF6) // bright signature FALAK violet
+    private static let falakOrchid    = Color(hex: 0xB44CFF) // electric FALAK dark-mode accent
+    private static let falakAmber     = Color(hex: 0xF59E0B) // warm amber transition
+    private static let falakCrimson   = Color(hex: 0xDC2626) // deep closed crimson
+    private static let falakRose      = Color(hex: 0xF43F5E) // bright lap-2 rose
+    private static let falakGlowPink  = Color(hex: 0xFF5D7A) // radiant leading tip
+
+    private static func lerp(_ a: (Double, Double, Double), _ b: (Double, Double, Double), t: Double) -> Color {
+        let k = min(max(t, 0), 1)
+        return Color(
+            red: a.0 + (b.0 - a.0) * k,
+            green: a.1 + (b.1 - a.1) * k,
+            blue: a.2 + (b.2 - a.2) * k
+        )
+    }
+
+    private static func rgb(_ hex: Int) -> (Double, Double, Double) {
+        (
+            Double((hex >> 16) & 0xFF) / 255.0,
+            Double((hex >> 8) & 0xFF) / 255.0,
+            Double(hex & 0xFF) / 255.0
+        )
+    }
+
+    private var baseStartColor: Color {
+        if isShort || progress >= 1.0 { return Self.falakCrimson }
+        return Self.falakViolet
+    }
+
+    private var baseEndColor: Color {
+        if isShort || progress >= 1.0 { return Self.falakRose }
+        if progress <= 0.55 {
+            let t = progress / 0.55
+            return Self.lerp(Self.rgb(0x8B5CF6), Self.rgb(0xB44CFF), t: t)
+        }
+        let t = min(1.0, (progress - 0.55) / 0.45)
+        if t < 0.5 {
+            return Self.lerp(Self.rgb(0xB44CFF), Self.rgb(0xF59E0B), t: t * 2.0)
+        }
+        return Self.lerp(Self.rgb(0xF59E0B), Self.rgb(0xDC2626), t: (t - 0.5) * 2.0)
+    }
+
+    private var trackColor: Color {
+        if isShort || progress >= 1.0 { return Self.falakCrimson.opacity(0.16) }
+        if progress >= 0.55 { return Self.falakPurple.opacity(0.15) }
+        return Self.falakPurple.opacity(0.16)
+    }
+
+    private var lapGradientStops: [Gradient.Stop] {
+        if isShort || progress >= 1.0 {
+            return [
+                .init(color: Self.falakCrimson, location: 0.0),
+                .init(color: Self.falakRose, location: 0.52),
+                .init(color: Self.falakCrimson, location: 1.0)
+            ]
+        }
+        let shown = max(0.01, min(progress, 1.0))
+        if shown <= 0.55 {
+            return [
+                .init(color: Self.falakViolet, location: 0.0),
+                .init(color: Self.falakPurple, location: shown * 0.55),
+                .init(color: baseEndColor, location: shown),
+                .init(color: Self.falakViolet, location: 1.0)
+            ]
+        }
+        return [
+            .init(color: Self.falakViolet, location: 0.0),
+            .init(color: Self.falakOrchid, location: shown * 0.40),
+            .init(color: Self.falakAmber, location: shown * 0.72),
+            .init(color: baseEndColor, location: shown),
+            .init(color: Self.falakViolet, location: 1.0)
+        ]
+    }
+
+    private var overflowGradientStops: [Gradient.Stop] {
+        let lapNum = Int(floor(progress))
+        let frac = min(0.999, max(0.0, progress - Double(lapNum)))
+        if lapNum >= 2 {
+            // 3rd lap+ glows brighter coral-pink over deep rose-crimson
+            return [
+                .init(color: Self.falakRose, location: 0.0),
+                .init(color: Color(hex: 0xFF6B8A), location: max(0.02, frac * 0.55)),
+                .init(color: Color(hex: 0xFF94A8), location: max(0.03, frac)),
+                .init(color: Self.falakRose, location: 1.0)
+            ]
+        }
+        return [
+            .init(color: Self.falakRose, location: 0.0),
+            .init(color: Self.falakGlowPink, location: max(0.02, frac * 0.6)),
+            .init(color: Color(hex: 0xFF7A90), location: max(0.03, frac)),
+            .init(color: Self.falakRose, location: 1.0)
+        ]
+    }
+
+    private var overflowTipColor: Color {
+        progress >= 2.0 ? Color(hex: 0xFF94A8) : Color(hex: 0xFF7A90)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let size = min(geo.size.width, geo.size.height)
+            let radius = max(1, (size - lineWidth) / 2.0)
+            let center = CGPoint(x: geo.size.width / 2.0, y: geo.size.height / 2.0)
+            let baseShown = min(max(progress, 0), 1.0)
+            let isMultiLap = progress > 1.001
+            let overflowFrac = isMultiLap ? min(0.999, progress - floor(progress)) : 0.0
+            let lapIndex = Int(floor(progress))
+
+            let startPoint = CGPoint(x: center.x, y: center.y - radius)
+            let baseAngle = -Double.pi / 2.0 + baseShown * 2.0 * Double.pi
+            let baseTipPoint = CGPoint(
+                x: center.x + CGFloat(cos(baseAngle)) * radius,
+                y: center.y + CGFloat(sin(baseAngle)) * radius
+            )
+            let overAngle = -Double.pi / 2.0 + overflowFrac * 2.0 * Double.pi
+            let overTipPoint = CGPoint(
+                x: center.x + CGFloat(cos(overAngle)) * radius,
+                y: center.y + CGFloat(sin(overAngle)) * radius
+            )
+
+            ZStack {
+                // 1. Background track ring
+                Circle()
+                    .stroke(trackColor, lineWidth: lineWidth)
+                    .frame(width: radius * 2, height: radius * 2)
+
+                // 2. Soft ambient glow behind the active arc (clean, never muddy on light mode)
+                if baseShown > 0.01 {
+                    Circle()
+                        .trim(from: 0, to: baseShown)
+                        .stroke(
+                            isShort || progress >= 1.0 ? Self.falakRose : Self.falakPurple,
+                            style: StrokeStyle(lineWidth: lineWidth + 2, lineCap: .round)
+                        )
+                        .frame(width: radius * 2, height: radius * 2)
+                        .rotationEffect(.degrees(-90))
+                        .blur(radius: 6)
+                        .opacity(isShort || progress >= 1.0 ? 0.28 : 0.20)
+                }
+
+                // 3. Base lap arc (butt cap + explicit matched start/end circles = zero 12 o'clock seam!)
+                if baseShown > 0.002 {
+                    // Arc body
+                    Circle()
+                        .trim(from: 0, to: baseShown)
+                        .stroke(
+                            AngularGradient(
+                                gradient: Gradient(stops: lapGradientStops),
+                                center: .center
+                            ),
+                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .butt)
+                        )
+                        .frame(width: radius * 2, height: radius * 2)
+                        .rotationEffect(.degrees(-90))
+
+                    // Seamless rounded start cap at 12 o'clock
+                    Circle()
+                        .fill(baseStartColor)
+                        .frame(width: lineWidth, height: lineWidth)
+                        .position(startPoint)
+
+                    // Rounded leading tip cap (with soft depth shadow only when wrapping past 95%!)
+                    if !isMultiLap {
+                        Circle()
+                            .fill(baseEndColor)
+                            .frame(width: lineWidth, height: lineWidth)
+                            .shadow(
+                                color: .black.opacity(baseShown > 0.90 ? 0.28 : 0.0),
+                                radius: 3.5,
+                                x: CGFloat(-sin(baseAngle)) * 2.0,
+                                y: CGFloat(cos(baseAngle)) * 2.0
+                            )
+                            .position(baseTipPoint)
+                    }
+                }
+
+                // 4. Multi-lap Apple Fitness overlap arc (when progress > 1.0 — 2nd round, 3rd round...)
+                if isMultiLap && overflowFrac > 0.002 {
+                    // Soft directional shadow cast by the overlapping arc strictly onto the ring underneath
+                    Circle()
+                        .trim(from: 0, to: overflowFrac)
+                        .stroke(
+                            Color.black.opacity(0.32),
+                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                        )
+                        .frame(width: radius * 2, height: radius * 2)
+                        .rotationEffect(.degrees(-90))
+                        .offset(
+                            x: CGFloat(-sin(overAngle)) * 1.5,
+                            y: CGFloat(cos(overAngle)) * 1.5
+                        )
+                        .blur(radius: 4)
+                        .mask(
+                            Circle()
+                                .stroke(Color.black, lineWidth: lineWidth)
+                                .frame(width: radius * 2, height: radius * 2)
+                        )
+
+                    // Brighter overlapping lap arc body
+                    Circle()
+                        .trim(from: 0, to: overflowFrac)
+                        .stroke(
+                            AngularGradient(
+                                gradient: Gradient(stops: overflowGradientStops),
+                                center: .center
+                            ),
+                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .butt)
+                        )
+                        .frame(width: radius * 2, height: radius * 2)
+                        .rotationEffect(.degrees(-90))
+
+                    // Seamless rounded start cap for overlap lap
+                    Circle()
+                        .fill(Self.falakRose)
+                        .frame(width: lineWidth, height: lineWidth)
+                        .position(startPoint)
+
+                    // Iconic Apple Fitness overlapping leading tip circle with crisp curved shadow
+                    Circle()
+                        .fill(overflowTipColor)
+                        .frame(width: lineWidth, height: lineWidth)
+                        .shadow(
+                            color: .black.opacity(0.42),
+                            radius: 4.5,
+                            x: CGFloat(-sin(overAngle)) * 2.5,
+                            y: CGFloat(cos(overAngle)) * 2.5
+                        )
+                        .position(overTipPoint)
+                }
+
+                // 5. Iconic Apple Fitness start-cap chevron/arrow at 12 o'clock (single for lap 1, double for lap 2+)
+                if baseShown > 0.025 {
+                    Image(systemName: lapIndex >= 1 ? "chevron.right.2" : "arrow.right")
+                        .font(.system(size: max(6.5, lineWidth * (lapIndex >= 1 ? 0.50 : 0.56)), weight: .black))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .position(startPoint)
+                }
             }
         }
     }

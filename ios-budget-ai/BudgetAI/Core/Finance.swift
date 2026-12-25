@@ -243,6 +243,11 @@ struct Finance {
         bills.filter { !$0.isPaidForCurrentCycle(now: now) }.sorted { $0.nextDueDate < $1.nextDueDate }
     }
 
+    /// Unpaid bills falling inside (or overdue before the end of) the current pay cycle only.
+    var upcomingBillsInCycle: [Bill] {
+        upcomingBills.filter { $0.nextDueDate < thisMonth.end }
+    }
+
     var billsDueRestOfMonth: Double {
         bills.filter { !$0.isPaidForCurrentCycle(now: now) && $0.nextDueDate < thisMonth.end }.reduce(0) { $0 + $1.amount }
     }

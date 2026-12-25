@@ -160,6 +160,7 @@ struct HomeView: View {
     @AppStorage(Keys.homeHiddenAccounts) private var homeHiddenAccounts = ""
     @AppStorage(Keys.timeMachineMainAccountID) private var timeMachineMainAccountIDRaw = ""
     @AppStorage(Keys.timeMachineAccountIDs) private var timeMachineAccountIDsRaw = ""
+    @AppStorage(Keys.transactionReviewEnabled) private var transactionReviewEnabled = true
     @State private var path = NavigationPath()
     @State private var showCustomizeItems = false
     @State private var billToPay: Bill?
@@ -441,7 +442,7 @@ struct HomeView: View {
                     DailySpendRingView(
                         progress: progress,
                         isShort: safe.isShort,
-                        lineWidth: 11
+                        lineWidth: 12.5
                     )
                     VStack(spacing: 1) {
                         Text(isOver ? "OVER" : "SPENT")
@@ -458,9 +459,9 @@ struct HomeView: View {
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(Theme.secondaryInk)
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 16)
                 }
-                .frame(width: 98, height: 98)
+                .frame(width: 100, height: 100)
 
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Safe to spend today")
@@ -562,18 +563,24 @@ struct HomeView: View {
             .buttonStyle(.plain)
 
             HStack(spacing: 8) {
-                if let amt = alert.amount {
-                    Text(Money.format(amt, currency))
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(Theme.ink)
+                HStack(spacing: 5) {
+                    if let amt = alert.amount {
+                        Text(Money.format(amt, currency))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    if !alert.timeframe.isEmpty {
+                        Text(alert.amount != nil ? "• \(alert.timeframe)" : alert.timeframe)
+                            .font(.caption2)
+                            .foregroundStyle(Theme.secondaryInk)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
-                if !alert.timeframe.isEmpty {
-                    Text(alert.amount != nil ? "• \(alert.timeframe)" : alert.timeframe)
-                        .font(.caption2)
-                        .foregroundStyle(Theme.secondaryInk)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 8)
+                .layoutPriority(0)
+                Spacer(minLength: 6)
                 Button {
                     withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
                         alertStateStore.markRead(alert)
@@ -586,12 +593,15 @@ struct HomeView: View {
                             .font(.caption2.weight(.bold))
                         Text("Mark as read")
                             .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
                     }
                     .foregroundStyle(Theme.cobalt)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(Theme.cobalt.opacity(0.12), in: Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
                 }
+                .layoutPriority(2)
                 .buttonStyle(PressableStyle())
             }
         }
@@ -659,54 +669,74 @@ struct HomeView: View {
 
     @ViewBuilder
     private var duplicatesBanner: some View {
-        let counts = transactions.reduce(into: (pending: 0, duplicate: 0)) { acc, tx in
-            if tx.isPending { acc.pending += 1 }
-            if tx.isPossibleDuplicate { acc.duplicate += 1 }
-        }
-        if counts.pending > 0 {
-            Button { appState.openTransactions(filter: .review) } label: {
-                HStack(spacing: 12) {
-                    IconBadge(symbol: "clock.fill", color: Theme.warning, size: 38)
-                    Text("\(counts.pending) SMS transaction\(counts.pending == 1 ? "" : "s") to approve")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.ink)
-                    Spacer()
-                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                }
-                .card(padding: 12)
+        if transactionReviewEnabled {
+            let counts = transactions.reduce(into: (pending: 0, duplicate: 0)) { acc, tx in
+                if tx.isPending { acc.pending += 1 }
+                if tx.isPossibleDuplicate { acc.duplicate += 1 }
             }
-            .buttonStyle(PressableStyle())
-        }
-        if counts.duplicate > 0 {
-            Button { appState.openTransactions(filter: .review) } label: {
-                HStack(spacing: 12) {
-                    IconBadge(symbol: "exclamationmark.2", color: Theme.negative, size: 38)
-                    Text("\(counts.duplicate) possible duplicate\(counts.duplicate == 1 ? "" : "s") to review")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.ink)
-                    Spacer()
-                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+            if counts.pending > 0 {
+                Button { appState.openTransactions(filter: .review) } label: {
+                    HStack(spacing: 12) {
+                        IconBadge(symbol: "clock.fill", color: Theme.warning, size: 38)
+                        Text("\(counts.pending) SMS transaction\(counts.pending == 1 ? "" : "s") to approve")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                    }
+                    .card(padding: 12)
                 }
-                .card(padding: 12)
+                .buttonStyle(PressableStyle())
             }
-            .buttonStyle(PressableStyle())
+            if counts.duplicate > 0 {
+                Button { appState.openTransactions(filter: .review) } label: {
+                    HStack(spacing: 12) {
+                        IconBadge(symbol: "exclamationmark.2", color: Theme.negative, size: 38)
+                        Text("\(counts.duplicate) possible duplicate\(counts.duplicate == 1 ? "" : "s") to review")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                    }
+                    .card(padding: 12)
+                }
+                .buttonStyle(PressableStyle())
+            }
         }
     }
 
     private func billsSection(_ f: Finance) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let inCycle = f.upcomingBillsInCycle
+        let groupedByCat: [(category: SpendCategory, bills: [Bill])] = {
+            var order: [SpendCategory] = []
+            var buckets: [SpendCategory: [Bill]] = [:]
+            for bill in inCycle {
+                if buckets[bill.category] == nil { order.append(bill.category) }
+                buckets[bill.category, default: []].append(bill)
+            }
+            return order.map { ($0, buckets[$0] ?? []) }
+        }()
+        let visibleGroups = Array(groupedByCat.prefix(3))
+        let hasFutureUnpaid = inCycle.isEmpty && !f.upcomingBills.isEmpty
+
+        return VStack(alignment: .leading, spacing: 10) {
             SectionTitle(title: "Upcoming bills") {
                 NavigationLink("See all", value: HomeRoute.bills).font(.subheadline.weight(.medium))
             }
             .padding(.horizontal, 4)
             VStack(spacing: 0) {
-                let upcoming = Array(f.upcomingBills.prefix(3))
-                if upcoming.isEmpty {
+                if visibleGroups.isEmpty {
                     NavigationLink(value: HomeRoute.bills) {
                         HStack(spacing: 12) {
                             if f.bills.isEmpty {
                                 IconBadge(symbol: "calendar.badge.plus", color: Theme.cobalt)
                                 Text("Add your first bill to get reminders").font(.subheadline).foregroundStyle(Theme.ink)
+                            } else if hasFutureUnpaid {
+                                IconBadge(symbol: "checkmark.seal.fill", color: Theme.positive)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("No bills left in this cycle 🎉").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink)
+                                    Text("Tap See all to view future bills").font(.caption).foregroundStyle(Theme.secondaryInk)
+                                }
                             } else {
                                 IconBadge(symbol: "checkmark.seal.fill", color: Theme.positive)
                                 VStack(alignment: .leading, spacing: 2) {
@@ -721,12 +751,50 @@ struct HomeView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                ForEach(Array(upcoming.enumerated()), id: \.element.id) { index, bill in
-                    Button { billToPay = bill } label: {
-                        BillRow(bill: bill, currency: currency).padding(.horizontal, 14).padding(.vertical, 10)
+                ForEach(Array(visibleGroups.enumerated()), id: \.element.category.id) { index, entry in
+                    if entry.bills.count == 1, let bill = entry.bills.first {
+                        Button { billToPay = bill } label: {
+                            BillRow(bill: bill, currency: currency).padding(.horizontal, 14).padding(.vertical, 10)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        let total = entry.bills.reduce(0.0) { $0 + $1.amount }
+                        let earliest = entry.bills.min(by: { $0.nextDueDate < $1.nextDueDate })
+                        NavigationLink(value: HomeRoute.bills) {
+                            HStack(spacing: 12) {
+                                CategoryIcon(category: entry.category, size: 32)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(entry.category.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(Theme.ink)
+                                            .lineLimit(1)
+                                        Text("\(entry.bills.count)")
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                            .foregroundStyle(Theme.secondaryInk)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Theme.track, in: Capsule())
+                                    }
+                                    if let earliest {
+                                        Text("\(entry.bills.count) bills · next \(earliest.nextDueDate.formatted(.dateTime.month(.abbreviated).day()))")
+                                            .font(.caption)
+                                            .foregroundStyle(earliest.nextDueDate < Calendar.current.startOfDay(for: .now) ? Theme.negative : Theme.secondaryInk)
+                                    }
+                                }
+                                Spacer()
+                                Text(Money.format(total, currency))
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(Theme.ink)
+                                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
-                    if index < upcoming.count - 1 { Divider().padding(.leading, 70) }
+                    if index < visibleGroups.count - 1 { Divider().padding(.leading, 70) }
                 }
             }
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
